@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run the KiloArc engine with the Python environment in .venv, or the one
+# named by KILOARC_PYTHON.
+set -eu
+root=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+python=${KILOARC_PYTHON:-}
+if [ -z "$python" ]; then
+    python=python3
+    [ -x "$root/.venv/bin/python" ] && python="$root/.venv/bin/python"
+fi
+exec "$python" "$root/python/qwen4_w4_decode.py" "$@"

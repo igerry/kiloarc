@@ -1,0 +1,12 @@
+/build/
+/.venv/
+/models/
+__pycache__/
+*.pyc
+.DS_Store
+
+# local working notes, not published
+CLAUDE.md
+
+# development notes, experiments and measurements (separate local git repository), not published
+internal/

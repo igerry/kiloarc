@@ -1,0 +1,280 @@
+"""Greedy generation with the checkpoint's MTP layer and reversible verification."""
+from collections import OrderedDict, deque
+import ctypes as c
+
+import torch
+
+from qwen4_chunk_prefill import ChunkPrefill
+from qwen4_draft import DraftGraph, DraftPredictor
+from qwen4_mtp_graph import make_speed_pair
+
+
+class SpeculativeDecoder:
+    def __init__(self,engine,kernel):
+        self.engine, self.kernel = engine, kernel
+        self.predictor = DraftPredictor(engine.source,engine.model,engine.head,engine.ops,kernel)
+        self.warm_targets, self.warm_drafts, self.warm_rounds = {}, {}, {}
+        self.graphs = OrderedDict()
+        self.drafts = OrderedDict()
+        self.mapped_embeddings = None
+        self.draft_window = 256 if getattr(engine.ops,"native_weighted_pair",None) is not None else 0
+
+    def _prefix(self, capacity, cache, history):
+        engine = self.engine
+        return ChunkPrefill(engine.model, engine.ops, capacity, cache=cache, position=len(history),
+                            track_index=engine.sparse, allow_sparse=engine.sparse)
+
+    def _target(self, seed, history, *, workspace=None, graph_pool=None):
+        engine = self.engine
+        dense = seed.capacity <= engine.dense_budget
+        ops = engine.ops
+        fuse_residuals = dense and hasattr(ops.library, "qwen4_residual_norm_decode_batch")
+        weighted = getattr(ops, "native_qsa_stage", None) == "weighted"
+        screen = engine.screen_head if dense and getattr(engine.screen_head, "refine_pair", None) else None
+        return make_speed_pair(seed, engine.head, history, engine.shared, self.kernel,
+                               track_index=engine.sparse, retain_residual=True,
+                               fuse_residuals=fuse_residuals, share_qsa_projections=dense and weighted,
+                               fuse_final=fuse_residuals and hasattr(ops.library, "qwen4_hc_final_batch"),
+                               workspace=workspace, graph_pool=graph_pool, screen=screen)
+
+    def warmup(self, cache, history):
+        engine = self.engine
+        # Keep the real 64-slot attention shapes used by the paired arithmetic.
+        # State and temporary memory are reused within each graph family.
+        cap = min(engine.capacity, engine.dense_budget, 2048)
+        sizes = sorted(set(range(64, cap+1, 64)) | {cap}, reverse=True)
+        target_pool, draft_pool = torch.xpu.graph_pool_handle(), torch.xpu.graph_pool_handle()
+        round_pool = None
+        if self.engine.screen_head is not None and getattr(self.engine.screen_head,"refine_pair",None):
+            self.mapped_embeddings = MappedDraftEmbeddings.create(self.predictor)
+            if self.mapped_embeddings is not None:
+                round_pool = torch.xpu.graph_pool_handle()
+        target_workspace = draft_workspace = None
+        for capacity in sizes:
+            seed = self._prefix(capacity, cache, history)
+            target = self._target(seed, history, workspace=target_workspace, graph_pool=target_pool)
+            target.step(history + [0, 0], force_reject=True)
+            draft = DraftGraph(self.predictor, capacity, engine.screen_head,
+                               workspace=draft_workspace, graph_pool=draft_pool)
+            draft.warmup()
+            if target_workspace is None:
+                target_workspace, draft_workspace = target.cache, draft
+            self.warm_targets[capacity], self.warm_drafts[capacity] = target, draft
+            if round_pool is not None:
+                target.reset(seed,history,wait=False)
+                self.warm_rounds[capacity] = SpeculativeRound(
+                    target,draft,self.mapped_embeddings,history,round_pool)
+
+
+    def draft_prefill(self, ids, capacity):
+        if self.engine.ops.prepare_draft_kv is None or len(ids)>2048:
+            return None
+        return DraftPrefill(self.predictor, ids, min(capacity, len(ids)),
+                            sparse=capacity>self.predictor.layer.self_attn.indexer.token_budget)
+
+    def request(self, run, cache, history, residual, first, *, prefilled=None):
+        capacity = run.positions.numel()
+        target = self.warm_targets.get(capacity)
+        if target is None:
+            target = self.graphs.get(capacity)
+        if target is None:
+            if len(self.graphs)>=2:
+                self.graphs.popitem(last=False)
+            seed = self._prefix(capacity, cache, history)
+            target = self.graphs[capacity] = self._target(seed, history)
+        else:
+            target.reset_cache(cache,len(history),wait=False)
+        if capacity in self.graphs:
+            self.graphs.move_to_end(capacity)
+
+        base = 0
+        draft_capacity = capacity
+        room = capacity-len(history)
+        if (self.draft_window and len(history)>self.engine.dense_budget
+                and self.draft_window+room<=self.engine.dense_budget):
+            base = len(history)-1-self.draft_window
+            draft_capacity = ((self.draft_window+room+63)//64)*64
+        draft = self.warm_drafts.get(draft_capacity)
+        if draft is None:
+            if draft_capacity not in self.drafts:
+                if len(self.drafts)>=2:
+                    self.drafts.popitem(last=False)
+                self.drafts[draft_capacity] = DraftGraph(self.predictor,draft_capacity,self.engine.screen_head)
+            self.drafts.move_to_end(draft_capacity)
+            draft = self.drafts[draft_capacity]
+        draft.set_position_base(base)
+        if prefilled is not None:
+            draft.reset(prefilled)
+            return SpeculativeRequest(target,draft,history,residual,first,
+                                      fused=self.warm_rounds.get(capacity))
+        retained = self.predictor.session(storage=(draft.keys,draft.values))
+        if len(history)>1:
+            if draft.sparse:
+                begin = 0
+                while begin<len(history)-1:
+                    width = self.engine.dense_budget if begin==0 else self.engine.sparse_chunk
+                    end = min(begin+width,len(history)-1)
+                    retained.append(residual[:,begin:end],history[begin+1:end+1],sparse=True,cache_only=True)
+                    begin = end
+            else:
+                retained.append(residual[:,base:-1],history[base+1:],position_delta=base,
+                                cache_only=True,seed_index=False)
+        draft.reset(retained)
+        return SpeculativeRequest(target,draft,history,residual[:,-1:],first,bounded=bool(base))
+
+
+class MappedDraftEmbeddings:
+    def __init__(self, host, gather):
+        self.host, self.gather = host, gather
+
+    @classmethod
+    def create(cls, predictor):
+        ops, table = predictor.ops, predictor.embeddings
+        symbol = getattr(ops.library,"qwen4_read_draft_embeddings",None)
+        if predictor.decode is None or symbol is None or getattr(table,"parts",0) != 1:
+            return None
+        weight = table.src.tensor(table.name(0))
+        if weight.dtype != torch.bfloat16 or weight.size(1) != 2048:
+            return None
+        try:
+            host = torch.empty(weight.shape,dtype=weight.dtype,pin_memory=True)
+        except RuntimeError:
+            return None
+        supported = ops.library.qwen4_host_input_supported
+        supported.argtypes, supported.restype = [c.c_void_p,c.c_void_p],c.c_int
+        stream = torch.xpu.current_stream(predictor.device)
+        if not supported(stream.sycl_queue,host.data_ptr()):
+            return None
+        host.copy_(weight)
+        return cls(host,ops.bind(symbol,3))
+
+    def __call__(self, ids, out):
+        # DecodeOps.bind selects the submission stream from its first tensor.
+        self.gather(out,ids,self.host)
+
+
+class SpeculativeRound:
+    """Verify on device and prepare the following round before one readback."""
+    def __init__(self, target, draft, embeddings, history, pool):
+        self.target, self.draft = target, draft
+        self.graph = torch.xpu.XPUGraph()
+        # The native gather captures raw addresses. Keep this destination
+        # alive independently of the graph's temporary allocation pool.
+        self.draft_input = draft.keys.new_empty((1,2,2048))
+        captured = []
+        hook = target.model.hyper_connection_mixer.register_forward_pre_hook(
+            lambda _module, args: captured.append(args[0]))
+        target._stage(history+[0,0],False)
+        try:
+            with torch.xpu.graph(self.graph,pool=pool):
+                result, self.hidden, _ = target._forward()
+                self.residual = captured[-1]
+                accepted, winner = result.unbind()
+                following = torch.stack((torch.where(accepted.bool(),target.ids[0,1],winner),winner))
+                embeddings(following,self.draft_input)
+                draft.position.copy_(target.position-1-accepted)
+                positions = draft.position+draft.slots[:2]
+                output = draft.predictor.decode(self.residual,self.draft_input,positions,draft,accepted.reshape(1))
+                score = draft.screen(output)[0]
+                proposal = 0x7fffffff-(score & 0x7fffffff)
+                self.results = torch.stack((accepted,winner,proposal)).flatten()
+        finally:
+            hook.remove()
+        # Instantiate and exercise the graph before the server accepts requests.
+        self.graph.replay()
+        target.stream.synchronize()
+
+    def step(self, inputs):
+        target = self.target
+        if target.failed or target.length+2>target.capacity:
+            raise RuntimeError("fused verification needs a usable target and room for two positions")
+        target._stage(inputs,False)
+        target.failed = True
+        self.graph.replay()
+        accepted, token, proposal = self.results.tolist()
+        target.length += 1+accepted
+        self.draft.length = target.length
+        target.last_accepted = bool(accepted)
+        target.hidden, target.residual = self.hidden, self.residual
+        target.failed = False
+        return bool(accepted), token, proposal
+
+
+class DraftPrefill:
+    """Project the draft prefix on the model stream as target residuals arrive."""
+
+    def __init__(self, predictor, ids, capacity, *, sparse):
+        self.ids, self.sparse = ids, sparse
+        keys = torch.empty((1, 2, capacity, 256), device=predictor.device, dtype=torch.bfloat16)
+        self.seed = predictor.session(storage=(keys, torch.empty_like(keys)))
+        self.offset, self.last = 0, None
+
+    def capture(self, _module, inputs):
+        rows = inputs[0]
+        end = self.offset + rows.size(1)
+        if end > len(self.ids):
+            raise RuntimeError("draft prefill received extra target positions")
+        right = min(end, len(self.ids)-1)
+        if right > self.offset:
+            following = self.ids[self.offset+1:right+1]
+            self.seed.append(rows[:, :len(following)], following, sparse=self.sparse,
+                             cache_only=True, seed_index=self.sparse)
+        if end == len(self.ids):
+            self.last = rows[:, -1:].clone()
+        self.offset = end
+
+    def finish(self):
+        if self.last is None or self.seed.length != len(self.ids)-1:
+            raise RuntimeError("draft prefill did not receive every target position")
+        return self.last, self.seed
+
+
+class SpeculativeRequest:
+    def __init__(self,target,draft,history,hidden,first,*,bounded=False,fused=None):
+        self.target,self.draft = target,draft
+        self.bounded = bounded
+        self.fused, self.proposal = fused, None
+        self.history = history.copy()
+        self.prefix_tokens = len(history)
+        self.hidden,self.following = hidden,[first]
+        self.recent = deque(maxlen=8)
+        self.verified = self.accepted = 0
+
+    @property
+    def low_acceptance(self):
+        # Around 0.57 acceptance is the measured dense-path break-even.
+        if len(self.recent)==8:
+            return sum(self.recent)<5
+        if self.bounded and len(self.recent)>=2:
+            # The paired long step needs roughly one acceptance per two steps.
+            return not any(self.recent) or (len(self.recent)>=3 and sum(self.recent)<=1)
+        return len(self.recent)>=4 and not any(self.recent)
+
+    def step(self, current, remaining=None):
+        proposal = self.proposal
+        if proposal is None:
+            proposal = self.draft.proposal(self.hidden,self.following)
+        inputs = self.history+[current,proposal]
+        if self.fused is not None and self.verified>=8 and remaining!=2:
+            accepted, next_token, self.proposal = self.fused.step(inputs)
+        else:
+            step = self.target.step(inputs)
+            accepted, next_token = step.accepted, step.next_token
+            self.proposal = None
+        self.history.append(current)
+        self.verified += 1
+        self.recent.append(accepted)
+        if accepted:
+            self.accepted += 1
+            self.history.append(proposal)
+            self.hidden = self.target.residual[:,:2]
+            self.following = [proposal,next_token]
+        else:
+            self.hidden = self.target.residual[:,:1]
+            self.following = [next_token]
+        return self.following[:]
+
+    def commit(self, session):
+        if self.verified:
+            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens)
+            session.cached = self.history
