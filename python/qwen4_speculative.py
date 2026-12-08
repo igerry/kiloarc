@@ -400,10 +400,17 @@ class SpeculativeRequest:
             self.following = [next_token]
         return self.following[:]
 
-    def commit(self, session):
+    def commit(self, session, length=None):
         if self.verified:
-            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens)
-            session.cached = self.history
+            drop = _overshoot(self.history, length)
+            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens,drop=drop)
+            session.cached = self.history[:len(self.history)-drop]
+
+
+def _overshoot(history, length):
+    """Committed positions past ``length``, the positions single-step decoding would have
+    consumed when the request stopped; they all come from the last verification step."""
+    return 0 if length is None else max(0, len(history)-length)
 
 
 class ChainRequest:
@@ -451,10 +458,11 @@ class ChainRequest:
         self.following = proposals[:accepted]+[next_token]
         return self.following[:]
 
-    def commit(self, session):
+    def commit(self, session, length=None):
         if self.verified:
-            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens)
-            session.cached = self.history
+            drop = _overshoot(self.history, length)
+            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens,drop=drop)
+            session.cached = self.history[:len(self.history)-drop]
         # Ordinary decoding continues with the numbers this request drew but did not use.
         session.spare_uniforms = self.uniforms
 

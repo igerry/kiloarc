@@ -491,9 +491,12 @@ class TextSession:
     def _start(self, ids, slots, sampling, visual, *, mtp=False, prepared=None):
         engine = self.engine
         self.target_slots = slots
-        defer_index = engine.defer_index and (not mtp or slots <= engine.dense_budget)
+        # A short prompt is prefilled by the captured graph, which defers its index, also
+        # with MTP. Such a decoder then indexes each later position as it decodes it.
+        short_mtp = mtp and engine.short_graph(len(ids),visual)
+        defer_index = engine.defer_index and (not mtp or slots <= engine.dense_budget or short_mtp)
         capacity = engine.capacity
-        if defer_index and (len(ids) < engine.dense_budget or slots <= engine.dense_budget):
+        if defer_index and ((len(ids) < engine.dense_budget and not mtp) or slots <= engine.dense_budget):
             capacity = engine.dense_budget
             slots = min(slots, capacity)
         visual_id = None if visual is None else visual.identity
@@ -510,6 +513,7 @@ class TextSession:
             cache = self.run.cache if reuse_buffers else self._cache_prefix(reused)
         elif reused:
             cache = self._cache_prefix(reused)
+            self._restore_ple_context(cache, reused)
             if engine.sparse:
                 cache, self.last_hidden = engine.append_sparse(
                     ids[reused:],cache,reused,visual,attention=attention,packed_owner=self.packed_owner)
@@ -547,7 +551,7 @@ class TextSession:
 
             # A short prompt replays the same captured graph as without MTP. Its
             # compressed index is deferred, which only a deferring decoder accepts.
-            short = engine.short_graph(len(ids),visual) and (defer_index or not engine.defer_index)
+            short = short_mtp and (defer_index or not engine.defer_index)
             cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,capture_short=short,
                                                      decode_kv=decode_kv,
                                                      mixer_hook=capture if draft is None else draft.capture)
@@ -601,6 +605,24 @@ class TextSession:
                 attention.flush_index(cache, length, self.run.rope)
                 attention.export_index(layer, length)
         return cache
+
+    def _restore_ple_context(self, cache, length):
+        """Set the PLE n-gram context to the IDs before ``length`` for a continued prefill.
+
+        Single-step decoding hashes the n-grams on the host from the session's IDs and does
+        not keep the model's ID history in the cache, which a continued prefill reads."""
+        for layer in self.engine.model.layers:
+            ple = getattr(layer, "ple", None)
+            if ple is None:
+                continue
+            embedding = ple.ple_embedding
+            state = cache.layers[embedding.layer_idx].conv_states.get(2)
+            if state is None:
+                continue
+            width = embedding.context_len
+            context = self.cached[max(0, length-width):length]
+            context = [embedding.eos_token_id]*(width-len(context)) + context
+            state.copy_(torch.tensor(context, dtype=state.dtype).view_as(state))
 
     def _new_decode(self, cache, capacity, slots, delta, *, defer_index, use_dense_av, decode_kv=None):
         engine = self.engine
@@ -699,10 +721,10 @@ class TextSession:
         self.cached.append(token)
         return next_id
 
-    def _finish_speculation(self, *, resume=False):
+    def _finish_speculation(self, *, resume=False, length=None):
         self.mtp_seed = None
         if self.speculation is not None:
-            self.speculation.commit(self)
+            self.speculation.commit(self, length)
             self.mtp_verified += self.speculation.verified
             self.mtp_accepted += self.speculation.accepted
             self.speculation = None
@@ -906,8 +928,13 @@ class TextSession:
                     yield piece
         finally:
             if self.speculation is not None:
+                # Without MTP the session holds the prompt and every returned token but the
+                # last; after EOS, which is not returned, also the last. A verification step
+                # can have consumed accepted drafts past the stop: leave them out, so the
+                # retained session equals one decoded without MTP.
+                consumed = len(ids)+len(tokens)-(stop_reason != "eos")
                 with engine.gpu_turn(),torch.inference_mode(),torch.xpu.stream(engine.stream):
-                    self._finish_speculation()
+                    self._finish_speculation(length=consumed)
             self.mtp_seed = None
             if (mtp and self.mtp_verified and slots>engine.dense_budget
                     and torch.xpu.memory_reserved(engine.device)>MTP_LONG_RESERVED_BYTES):

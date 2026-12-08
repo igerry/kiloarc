@@ -166,7 +166,9 @@ class TargetPairGraph:
             indexer = self.attention_blocks[0].indexer
             # The index query and pooled keys of each row come from the kernel of ordinary
             # sparse decoding (ops.update_sparse_index), so both rows select the same keys.
-            self.native_index = (self.sparse and track_index and getattr(self.ops, "index_update", None) is not None
+            # Below the dense budget too: the committed index then equals the one that
+            # single-step decoding defers and flushes with the same arithmetic.
+            self.native_index = (track_index and getattr(self.ops, "index_update", None) is not None
                                  and self.group_size == 4
                                  and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim)
                                  == (4, 1, 128))
@@ -301,7 +303,7 @@ class TargetPairGraph:
             if (getattr(self.ops,"native_qsa_stage",None)=="weighted"
                     and getattr(self.ops,"native_weighted_pair",None) is not None
                     and self.ops.live_index_pair is not None and self.ops.live_gather_pair is not None
-                    and indexer.compress_ratio==4 and indexer.token_budget==2048):
+                    and block.indexer.compress_ratio==4 and block.indexer.token_budget==2048):
                 mixed = self.ops.sparse_attention_pair(q,*kv,gate,positions,index_query,cache.pooled[i],
                                                        self.capacity,block.scaling)
                 return (block.o_proj if decode is None else decode.decode_o)(mixed),None
@@ -448,12 +450,17 @@ class TargetPairGraph:
             self.failed = False
             return TargetStep(self.last_accepted,token)
 
-    def copy_to_single(self, run, *, prefix_tokens=0):
-        """Publish committed state; the caller may already own a matching prefix."""
+    def copy_to_single(self, run, *, prefix_tokens=0, drop=0):
+        """Publish committed state; the caller may already own a matching prefix.
+
+        ``drop`` leaves out the last accepted rows of the last step: the request stopped
+        before the positions single-step decoding would have consumed."""
         if self.failed or self.last_accepted is None or run.model is not self.model:
             raise ValueError("the target graph has no committed step for this request")
+        if not 0 <= drop <= int(self.last_accepted):
+            raise ValueError("only accepted rows of the last step can be left out")
         with self.lock, torch.xpu.stream(self.stream):
-            length = self.length
+            length = self.length-drop
             if not 0<=prefix_tokens<=length:
                 raise ValueError("commit prefix exceeds the retained target state")
             prefix_groups = prefix_tokens//self.group_size
@@ -467,7 +474,7 @@ class TargetPairGraph:
                     attention.tail.copy_(self.cache.compressed_tail(i,length))
                     # Any deferred ordinary rows begin after this exact prefix.
                     attention.indexed_length = length
-            accepted = int(self.last_accepted)
+            accepted = int(self.last_accepted)-drop
             states, journals, lengths = [], [], []
             conv, conv_sources = [], []
             ids, id_sources = [], []
@@ -486,7 +493,7 @@ class TargetPairGraph:
                             conv.append(value)
                             conv_sources.append(state)
             if lengths:
-                torch._foreach_copy_(lengths, [self.position.view_as(lengths[0])]*len(lengths))
+                torch._foreach_copy_(lengths, [(self.position-drop).view_as(lengths[0])]*len(lengths))
                 torch._foreach_copy_(states, journals)
             if conv:
                 torch._foreach_copy_(conv, conv_sources)

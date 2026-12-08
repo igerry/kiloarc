@@ -233,10 +233,14 @@ class TargetRowsGraph:
         self.group_size = sizes.pop()
         ops = self.ops
         indexer = self.attention_blocks[0].indexer
-        if self.sparse and not (track_index and getattr(ops, "index_update", None) is not None
-                                and self.group_size == 4
-                                and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim)
-                                == (4, 1, 128)):
+        # Each row updates the compressed index with the kernel of single-step decoding, also
+        # below the dense budget: the committed index then equals the one that single-step
+        # decoding defers and flushes with the same arithmetic.
+        self.native_index = (track_index and getattr(ops, "index_update", None) is not None
+                             and self.group_size == 4
+                             and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim)
+                             == (4, 1, 128))
+        if self.sparse and not self.native_index:
             raise ValueError("sparse multi-row verification needs the native index update")
         if not (hasattr(ops.library, "qwen4_delta_step_rows") and hasattr(ops.library, "qwen4_hc_final_batch")
                 and getattr(run, "cached_ple_layers", None) and getattr(ops, "invariant_qsa", None) is not None):
@@ -270,7 +274,7 @@ class TargetRowsGraph:
             self.inputs = StagedInputs(self.model, ple, rows, data, mapped)
             self.cache = RowsCache(prefix, self.position, self.capacity, self.group_size, rows,
                                    track_index=track_index, workspace=workspace,
-                                   raw_slots=self.group_size if self.sparse else None)
+                                   raw_slots=self.group_size if self.native_index else None)
             self.saved_tails = {}
             self.winners = self.slots.new_zeros(rows)
             self.uniforms = torch.zeros(rows, dtype=torch.float32, device=device)
@@ -379,7 +383,9 @@ class TargetRowsGraph:
         decode = self.qsa_decode[i]
         if self.sparse:
             return self._sparse_attention(block, decode, positions, hidden_states, cache)
-        if cache.track_index:
+        if self.native_index:
+            self._update_index(block, positions, hidden_states, cache)
+        elif cache.track_index:
             indexer = block.indexer
             width = indexer.index_kv_heads * indexer.index_head_dim
             cos, sin = (part.index_select(1, positions) for part in self.rope)
@@ -399,24 +405,30 @@ class TargetRowsGraph:
                 for j in range(self.rows)]
         return decode.decode_o(torch.cat(rows, dim=1))
 
+    def _update_index(self, block, positions, hidden_states, cache):
+        """Update the compressed index row by row as single-step decoding does; returns each
+        row's index query."""
+        i = block.layer_idx
+        tail, pools = cache.raw[i], cache.pooled[i]
+        # The tail keeps one slot per position modulo the group size, so a rejected row can
+        # overwrite a committed position's slot; the step restores those slots afterwards.
+        self.saved_tails[i] = tail.clone()
+        return [self.ops.update_sparse_index(block.indexer, hidden_states[:, j:j + 1], self.rope,
+                                             positions[j:j + 1], tail, pools)
+                for j in range(self.rows)]
+
     def _sparse_attention(self, block, decode, positions, hidden_states, cache):
         """Each row as in single-step sparse decoding: update the compressed index with the
         row, then select and attend by the row's own causal length."""
         i = block.layer_idx
         kv = cache.keys[i], cache.values[i]
-        tail, pools = cache.raw[i], cache.pooled[i]
-        # The tail keeps one slot per position modulo the group size, so a rejected row can
-        # overwrite a committed position's slot; the step restores those slots afterwards.
-        self.saved_tails[i] = tail.clone()
+        pools = cache.pooled[i]
         q, gate = self.ops.attention_inputs(block, hidden_states, self.rope, positions, *kv,
                                            decode.decode_q, decode.decode_qkv)
-        rows = []
-        for j in range(self.rows):
-            position = positions[j:j + 1]
-            query = self.ops.update_sparse_index(block.indexer, hidden_states[:, j:j + 1], self.rope, position,
-                                                 tail, pools)
-            rows.append(sparse_decode_values(self.ops, block, q[:, :, j:j + 1], gate[:, j:j + 1], *kv, query,
-                                             pools, position, self.capacity))
+        queries = self._update_index(block, positions, hidden_states, cache)
+        rows = [sparse_decode_values(self.ops, block, q[:, :, j:j + 1], gate[:, j:j + 1], *kv, queries[j],
+                                     pools, positions[j:j + 1], self.capacity)
+                for j in range(self.rows)]
         return decode.decode_o(torch.cat(rows, dim=1))
 
     def _restore_tails(self, positions, accepted):
@@ -459,7 +471,7 @@ class TargetRowsGraph:
         positions = self.position + self.offsets
         future = self.slots[None, :] > positions[:, None]
         group = group_positions = None
-        if self.cache.track_index and not self.sparse:
+        if self.cache.track_index and not self.native_index:
             complete = (self.position + rows) // self.group_size
             group = (complete - 1).clamp_min(0)
             group_positions = group * self.group_size + self.group_offsets
@@ -496,7 +508,7 @@ class TargetRowsGraph:
         winners = self.winners
         matches = (self.ids[0, 1:] == winners[:-1]) & ~self.force_reject
         accepted = matches.long().cumprod(0).sum().reshape(1)
-        if self.sparse:
+        if self.native_index:
             self._restore_tails(positions, accepted)
         self.cache.accepted.copy_(accepted)
         self.position.add_(1 + accepted)
@@ -547,12 +559,22 @@ class TargetRowsGraph:
             self.failed = False
             return accepted, token
 
-    def copy_to_single(self, run, *, prefix_tokens=0):
-        """Publish the committed state to the single-step decoder."""
+    def copy_to_single(self, run, *, prefix_tokens=0, drop=0):
+        """Publish the committed state to the single-step decoder.
+
+        ``drop`` leaves out the last accepted rows of the last step: the request stopped
+        before the positions single-step decoding would have consumed."""
         if self.failed or self.last_accepted is None or run.model is not self.model:
             raise ValueError("the target graph has no committed step for this request")
+        if not 0 <= drop <= self.last_accepted:
+            raise ValueError("only accepted rows of the last step can be left out")
         with self.lock, torch.xpu.stream(self.stream):
-            length = self.length
+            length = self.length - drop
+            if drop and self.native_index:
+                # Restore the tail slots that the left-out rows wrote.
+                start = self.length - 1 - self.last_accepted
+                kept = torch.full((1,), self.last_accepted - drop, dtype=torch.long, device=self.slots.device)
+                self._restore_tails(self.offsets + start, kept)
             prefix_groups = prefix_tokens // self.group_size
             for i, attention in run.attention.items():
                 attention.keys[:, :, prefix_tokens:length].copy_(self.cache.keys[i][:, :, prefix_tokens:length])
@@ -563,10 +585,10 @@ class TargetRowsGraph:
                     attention.pools[:, groups:].zero_()
                     attention.tail.copy_(self.cache.compressed_tail(i, length))
                     attention.indexed_length = length
-            accepted = self.last_accepted
+            accepted = self.last_accepted - drop
             for i, snapshots in self.cache.recurrent.items():
                 layer = run.cache.layers[i]
-                layer.cumulative_length_linear.copy_(self.position.view_as(layer.cumulative_length_linear))
+                layer.cumulative_length_linear.copy_((self.position - drop).view_as(layer.cumulative_length_linear))
                 layer.recurrent_states[0].copy_(snapshots[accepted])
                 for idx, value in layer.conv_states.items():
                     if value is not None:

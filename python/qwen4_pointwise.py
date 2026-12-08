@@ -114,6 +114,11 @@ class DecodeOps:
         if self.index_update is not None:
             self.index_update.argtypes = [c.c_void_p]*10+[c.c_float,c.c_char_p,c.c_size_t]
             self.index_update.restype = c.c_int
+        self.index_update_rows = getattr(library, "qwen4_index_update_rows", None)
+        if self.index_update_rows is not None:
+            self.index_update_rows.argtypes = ([c.c_void_p]*5+[c.c_size_t]*2+[c.c_void_p]*2
+                                               +[c.c_float,c.c_char_p,c.c_size_t])
+            self.index_update_rows.restype = c.c_int
         self.prepare_draft_kv = getattr(library,"qwen4_prepare_draft_kv",None)
         if self.prepare_draft_kv is not None:
             self.prepare_draft_kv.argtypes = [c.c_void_p]*8+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
@@ -527,6 +532,19 @@ class DecodeOps:
                              indexer.q_layernorm.eps, error, len(error)):
             raise RuntimeError(error.value.decode())
         return query
+
+    def update_sparse_index_rows(self, indexer, projected, rope, start, tail, pools):
+        """Projected index features of positions ``start..``, as ``update_sparse_index`` of each
+        row in order would leave the tail and the compressed keys (no queries)."""
+        if projected.dtype != torch.bfloat16 or projected.shape[-1] != 640 or not projected.is_contiguous():
+            raise ValueError("the index row update needs contiguous BF16 projected rows")
+        rows = projected.numel() // 640
+        queue = torch.xpu.current_stream(projected.device).sycl_queue
+        error = c.create_string_buffer(256)
+        if self.index_update_rows(queue, projected.data_ptr(), indexer.k_layernorm.weight.data_ptr(),
+                                  *(part.data_ptr() for part in rope), start, rows,
+                                  tail.data_ptr(), pools.data_ptr(), indexer.q_layernorm.eps, error, len(error)):
+            raise RuntimeError(error.value.decode())
 
     def sparse_attention(self, q, keys, values, gate, positions, query, pools, slots, scale):
         query = query.contiguous()

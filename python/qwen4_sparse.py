@@ -17,6 +17,30 @@ def project_index(indexer, hidden, rope, *, query_needed=True):
     return q, torch.cat((k,cos,sin),dim=-1)
 
 
+_row_chunks = {}
+
+
+def row_chunk(projection, sample):
+    """The most rows per call (16, 8, 4 or 2, else 1) for which this projection gives every row
+    bit-identical to projecting that row alone. Linear kernels may round by row count, so
+    this is checked once per shape and device instead of assumed."""
+    key = (projection.in_features, projection.out_features, sample.dtype, str(sample.device))
+    if key not in _row_chunks:
+        generator = torch.Generator().manual_seed(0)
+        x = (torch.randn((1, 16, projection.in_features), generator=generator)*1.5).to(sample.dtype).to(sample.device)
+        single = torch.cat([projection(x[:, j:j+1]) for j in range(16)], dim=1)
+        _row_chunks[key] = next((size for size in (16, 8, 4, 2)
+                                 if torch.equal(torch.cat([projection(x[:, j:j+size]) for j in range(0, 16, size)],
+                                                          dim=1), single)), 1)
+    return _row_chunks[key]
+
+
+def index_projection_rows(projection, hidden):
+    """Index projections of many rows, each as single-step decoding computes it."""
+    size = row_chunk(projection, hidden)
+    return torch.cat([projection(hidden[:, j:j+size]) for j in range(0, hidden.size(1), size)], dim=1).contiguous()
+
+
 def compress(indexer, groups):
     dim = indexer.index_head_dim
     rope_width = (groups.size(-1)-dim)//2
@@ -184,6 +208,13 @@ class SparseCachedAttention(CachedAttention):
         self.tail.copy_(prefix.compression_tails["indexer"])
         self.indexed_length = prefix.keys.size(2)
 
+    @property
+    def native_index(self):
+        indexer = self.indexer
+        return (getattr(self.ops, "index_update", None) is not None
+                and indexer.compress_ratio == 4 and self.tail.shape == (1, 4, 256)
+                and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim) == (4, 1, 128))
+
     def remember_rows(self, slots):
         return self.deferred_rows if slots <= self.indexer.token_budget else None
 
@@ -198,6 +229,21 @@ class SparseCachedAttention(CachedAttention):
                 return
             raise ValueError("deferred QSA rows were not committed before sparse decode")
         layer = cache.layers[self.indexer.layer_idx]
+        if self.native_index:
+            # Index the rows as single-step decoding does, so a position's compressed key
+            # does not depend on whether it was decoded, verified or deferred.
+            rows = self.deferred_rows[:, start:length]
+            if getattr(self.ops, "index_update_rows", None) is not None:
+                projected = index_projection_rows(self.indexer.index_qk_proj, rows)
+                self.ops.update_sparse_index_rows(self.indexer, projected, rope, start, self.tail, self.pools)
+            else:
+                positions = torch.arange(start, length, device=self.tail.device)
+                for j in range(length-start):
+                    self.ops.update_sparse_index(self.indexer, rows[:, j:j+1], rope, positions[j:j+1],
+                                                 self.tail, self.pools)
+            self.indexed_length = length
+            self.export_index(layer, length)
+            return
         self.export_index(layer, start)
         row_rope = tuple(part[:,start:length] for part in rope)
         _, states = project_index(self.indexer, self.deferred_rows[:,start:length], row_rope, query_needed=False)
@@ -225,10 +271,7 @@ class SparseCachedAttention(CachedAttention):
         if dense and self.deferred_rows is not None:
             return self.attend(q,gate,pos,mask,self.keys,self.values),self.decode_o
         ratio = self.indexer.compress_ratio
-        if (not dense and self.ops.index_update is not None
-                and ratio == 4 and self.tail.shape == (1, 4, 256)
-                and (self.indexer.index_n_heads, self.indexer.index_kv_heads, self.indexer.index_head_dim)
-                    == (4, 1, 128)):
+        if not dense and self.native_index:
             query = self.ops.update_sparse_index(self.indexer, x, rope, pos, self.tail, self.pools)
         else:
             row_rope = tuple(part.index_select(1,pos) for part in rope)

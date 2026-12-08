@@ -419,6 +419,29 @@ extern "C" int qwen4_qsa_live_gather_pair(sycl::queue *q, const bf16 *keys, cons
                               error,bytes,selected_last);
 }
 
+// RMS norm with (1+weight) over one 128-wide index head, then RoPE on its first 64 lanes.
+// Shared by the one-row and the many-row update, so both round identically.
+static inline bf16 index_norm_rope(const sycl::nd_item<1> &it, const sycl::local_accessor<bf16,1> &norm,
+        float value, float weight, const bf16 *cosine, const bf16 *sine, float epsilon) {
+    const unsigned i=it.get_local_linear_id();
+    const float total=sycl::reduce_over_group(it.get_group(),value*value,sycl::plus<float>());
+    norm[i]=bf16((value*sycl::rsqrt(total/128.f+epsilon))*weight);
+    it.barrier(sycl::access::fence_space::local_space);
+    bf16 output=norm[i];
+    if (i<64) {
+        const float c=float(cosine[i]), s=float(sine[i]);
+        const float partner=i<32 ? -float(norm[i+32]) : float(norm[i-32]);
+        const bf16 u=bf16(float(output)*c), v=bf16(partner*s);
+        output=bf16(float(u)+float(v));
+    }
+    return output;
+}
+
+// The compressed key of one group from its four raw keys, in slot order.
+static inline float index_group_mean(float k0, float k1, float k2, float k3) {
+    return float(bf16((((k0+k1)+k2)+k3)*.25f));
+}
+
 // One row of projected index features. Only completed groups can be selected.
 extern "C" int qwen4_index_update(sycl::queue *q, const bf16 *projected,
         const bf16 *query_weight, const bf16 *key_weight,
@@ -427,7 +450,7 @@ extern "C" int qwen4_index_update(sycl::queue *q, const bf16 *projected,
     return submit([&] {
         q->submit([&](sycl::handler &h) {
             sycl::local_accessor<bf16,1> norm(128,h);
-            h.parallel_for(sycl::nd_range<1>(640,128),[=](sycl::nd_item<1> it) {
+            h.parallel_for(sycl::nd_range<1>(640,128),[=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const unsigned head=it.get_group_linear_id(), i=it.get_local_linear_id();
                 const size_t pos=*position, slot=pos%4;
                 const bool key=head==4;
@@ -439,24 +462,59 @@ extern "C" int qwen4_index_update(sycl::queue *q, const bf16 *projected,
                         tail[slot*256+192+i]=sine[pos*64+i];
                     }
                     if (slot!=3) return;
-                    const float sum=((float(tail[i])+float(tail[256+i]))+float(tail[512+i]))+value;
-                    value=float(bf16(sum*.25f));
+                    value=index_group_mean(float(tail[i]),float(tail[256+i]),float(tail[512+i]),value);
                 }
-                const float total=sycl::reduce_over_group(it.get_group(),value*value,sycl::plus<float>());
                 const float weight=1.f+float(key ? key_weight[i] : query_weight[i]);
-                norm[i]=bf16((value*sycl::rsqrt(total/128.f+epsilon))*weight);
-                it.barrier(sycl::access::fence_space::local_space);
-                bf16 output=norm[i];
-                if (i<64) {
-                    const float c=key ? float(tail[128+i]) : float(cosine[pos*64+i]);
-                    const float s=key ? float(tail[192+i]) : float(sine[pos*64+i]);
-                    const float partner=i<32 ? -float(norm[i+32]) : float(norm[i-32]);
-                    const bf16 u=bf16(float(output)*c), v=bf16(partner*s);
-                    output=bf16(float(u)+float(v));
-                }
+                const bf16 output=index_norm_rope(it,norm,value,weight,
+                                                  key ? tail+128 : cosine+pos*64,
+                                                  key ? tail+192 : sine+pos*64,epsilon);
                 if (key) pools[(pos/4)*128+i]=output;
                 else queries[head*128+i]=output;
             });
+        });
+    }, error, bytes);
+}
+
+// Rows start..start+rows-1 of projected index features at once, with the same result as
+// qwen4_index_update applied to each row in order (queries are not produced): every group
+// completed in the range is compressed, then the tail holds the last row of each slot.
+extern "C" int qwen4_index_update_rows(sycl::queue *q, const bf16 *projected, const bf16 *key_weight,
+        const bf16 *cosine, const bf16 *sine, size_t start, size_t rows,
+        bf16 *tail, bf16 *pools, float epsilon, char *error, size_t bytes) {
+    if (!q->has_property<sycl::property::queue::in_order>()) {
+        std::snprintf(error,bytes,"the index row update needs an in-order queue");
+        return 1;
+    }
+    return submit([&] {
+        if (!rows) return;
+        const size_t end=start+rows, first=start/4, groups=end/4-first;
+        if (groups) q->submit([&](sycl::handler &h) {
+            sycl::local_accessor<bf16,1> norm(128,h);
+            h.parallel_for(sycl::nd_range<1>(groups*128,128),[=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const size_t group=first+it.get_group_linear_id(), base=group*4;
+                const unsigned i=it.get_local_linear_id();
+                float k[4];
+                #pragma unroll
+                for (unsigned slot=0;slot<4;++slot) {
+                    const size_t pos=base+slot;
+                    k[slot]=pos>=start ? float(projected[(pos-start)*640+512+i]) : float(tail[slot*256+i]);
+                }
+                const float value=index_group_mean(k[0],k[1],k[2],k[3]);
+                const bool own=base>=start;
+                pools[group*128+i]=index_norm_rope(it,norm,value,1.f+float(key_weight[i]),
+                                                   own ? cosine+base*64 : tail+128,
+                                                   own ? sine+base*64 : tail+192,epsilon);
+            });
+        });
+        q->parallel_for(sycl::range<1>(4*128),[=](sycl::id<1> id) {
+            const size_t slot=id[0]/128, i=id[0]%128;
+            const size_t pos=(end-1)-(((end-1)%4+4-slot)%4);
+            if (pos<start) return;
+            tail[slot*256+i]=projected[(pos-start)*640+512+i];
+            if (i<64) {
+                tail[slot*256+128+i]=cosine[pos*64+i];
+                tail[slot*256+192+i]=sine[pos*64+i];
+            }
         });
     }, error, bytes);
 }
