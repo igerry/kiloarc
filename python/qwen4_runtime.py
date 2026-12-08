@@ -200,7 +200,7 @@ class ShortTextGraph:
 class TextEngine:
     """Read-only model resources shared by independently owned request caches."""
     def __init__(self, checkpoint, model, head, ops, screen_head, *, deterministic=True, context=2048,
-                 sparse_chunk=512, mtp_kernel=None, short_graphs=False):
+                 sparse_chunk=512, mtp_kernel=None, mtp_drafts=3, short_graphs=False):
         self.source, self.model, self.head, self.ops = checkpoint, model, head, ops
         self.screen_head = screen_head
         self.device = model.rotary_emb.inv_freq.device
@@ -234,6 +234,8 @@ class TextEngine:
         self.small_sampler = ops.sample_topk if getattr(ops,"sample_small",None) is not None else None
         self.active_requests = 0
         self.mtp_kernel, self.mtp_decoder = mtp_kernel,None
+        # Draft tokens proposed per verification step (--mtp N).
+        self.mtp_drafts = mtp_drafts
         self.memory_ceiling = None
 
     @contextmanager
@@ -286,7 +288,7 @@ class TextEngine:
     def speculative_decoder(self):
         if self.mtp_decoder is None:
             from qwen4_speculative import SpeculativeDecoder
-            self.mtp_decoder = SpeculativeDecoder(self,self.mtp_kernel)
+            self.mtp_decoder = SpeculativeDecoder(self,self.mtp_kernel,self.mtp_drafts)
         return self.mtp_decoder
 
     def encode(self, text):
@@ -681,7 +683,8 @@ class TextSession:
             with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
                 if engine.active_requests>1:
                     self.mtp_stop = "concurrent"
-                elif remaining<2:
+                elif remaining<engine.mtp_drafts+1:
+                    # A step can return every draft and the target's next token.
                     self.mtp_stop = "length"
                 elif self.speculation is not None and self.speculation.low_acceptance:
                     self.mtp_stop = "low_acceptance"

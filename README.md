@@ -88,7 +88,7 @@ print(reply.choices[0].message.content)
 - `--max-num-seqs 4`: how many HTTP requests run at once (default 8). Later requests wait in a queue. Each running request needs its own context memory.
 - `--api-key KEY`: require `Authorization: Bearer KEY` on every request.
 - `--reasoning-effort high`: think before answering by default. Requests can also set `reasoning_effort`; the thinking text is returned as `reasoning_content`.
-- `--mtp`: faster greedy text generation, with the same output as without it. Prompts longer than 2,048 tokens gain little and can be slower.
+- `--mtp [N]`: faster greedy text generation, with the same output as without it; `N` (1 to 3, default 3) tokens are guessed per step, which helps most on predictable text such as code. Prompts longer than 2,048 tokens gain little and can be slower.
 - `--temperature 0.7 --seed 1`: sampling instead of greedy decoding.
 - `--image photo.jpg`: ask about an image (with `--chat --text '...'`).
 - `kiloarc --help` lists everything.

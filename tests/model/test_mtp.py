@@ -21,9 +21,14 @@ def generate(weights, prompt, *extra):
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+@pytest.fixture(scope="module")
+def plain(weights):
+    return {prompt: generate(weights, prompt) for prompt in PROMPTS}
+
+
+@pytest.mark.parametrize("drafts", ["1", "2", "3"])
 @pytest.mark.parametrize("prompt", PROMPTS, ids=["prose", "code", "chinese"])
-def test_mtp_keeps_greedy_output(weights, prompt):
-    plain = generate(weights, prompt)
-    fast = generate(weights, prompt, "--mtp")
+def test_mtp_keeps_greedy_output(weights, plain, prompt, drafts):
+    fast = generate(weights, prompt, "--mtp", drafts)
     assert fast["mtp_verified"] > 0, "the request did not use MTP"
-    assert fast["ids"] == plain["ids"]
+    assert fast["ids"] == plain[prompt]["ids"]

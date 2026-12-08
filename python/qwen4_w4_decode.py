@@ -145,8 +145,9 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                         help="HTTP requests processed at once; later requests wait in a queue (default: 8)")
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off",
                         help="default thinking for chat requests that do not set reasoning_effort (default: off)")
-    parser.add_argument("--mtp", action="store_true",
-                        help="try speculative greedy decoding with the checkpoint MTP layer")
+    parser.add_argument("--mtp", type=int, nargs="?", const=3, default=None, metavar="N",
+                        help="speculative greedy decoding with the checkpoint MTP layer, "
+                             "proposing N tokens per step (1 to 3; default 3)")
     parser.add_argument("--chat", action="store_true", help="apply the checkpoint chat template to --text")
     parser.add_argument("--image", type=Path, action="append", default=[], help="image file included in the first user message")
     parser.add_argument("--stream", action="store_true", help="write completed text fragments as they arrive")
@@ -265,7 +266,19 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
         if action.dest not in public:
             action.help = argparse.SUPPRESS
     argv = sys.argv[1:] if argv is None else argv
+    # "--mtp" alone or "--mtp N": never take a following positional argument as N.
+    argv = [*argv]
+    for i, arg in enumerate(argv):
+        if arg == "--mtp":
+            following = argv[i+1] if i+1 < len(argv) else ""
+            if following.isdigit():
+                argv[i:i+2] = [f"--mtp={following}", ""]
+            else:
+                argv[i] = "--mtp=3"
+    argv = [arg for arg in argv if arg != ""]
     args = parser.parse_args(argv)
+    if args.mtp is not None and not 1 <= args.mtp <= 3:
+        parser.error("--mtp takes 1 to 3 draft tokens per step")
     args.checkpoint = resolve_checkpoint(parser, args.checkpoint)
     if args.kernel is None and args.device == "xpu":
         if not DEFAULT_KERNEL.is_file():
@@ -590,7 +603,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
             try:
                 engine = TextEngine(src, model, head, ops, screen_head,
                                     deterministic=args.deterministic_onednn is not False,context=args.context,
-                                    mtp_kernel=args.kernel if args.mtp else None,
+                                    mtp_kernel=args.kernel if args.mtp else None, mtp_drafts=args.mtp or 3,
                                     short_graphs=args.serve is not None and args.warmup is not False)
                 engine.report_context()
                 if args.serve is not None:

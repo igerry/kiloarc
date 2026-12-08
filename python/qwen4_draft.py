@@ -79,12 +79,12 @@ class DraftPredictor:
         return DraftSession(self,DynamicCache(config=self.config),storage=storage)
 
 
-    def finish_layer(self, residual, inject, attended):
+    def finish_layer(self, residual, inject, attended, *, multi=False):
         x = residual+(attended.unsqueeze(-2)*inject.unsqueeze(-1)).flatten(-2)
         inp,residual,inject = self.layer.mlp_hyper_connection(x)
         value = self.layer.mlp(inp)
         x = residual+(value.unsqueeze(-2)*inject.unsqueeze(-1)).flatten(-2)
-        return self.mixer(x)
+        return (self.mixer(x), x) if multi else self.mixer(x)
 
 
 class DraftHCWeights(SimpleNamespace):
@@ -118,6 +118,7 @@ class NativeDraftDecode:
         self.fc_hidden, self.fc_embedding = pack(predictor.fc_hidden), pack(predictor.fc_embedding)
         self.attn_hc, self.mlp_hc = hc_weights(layer.attn_hyper_connection), hc_weights(layer.mlp_hyper_connection)
         self.hc_pair = NativeHCMix(ops, ops.library, 2)
+        self.hc_rows = {}
         self.qkv = pack(torch.cat([proj.weight for proj in (attn.q_proj, attn.k_proj, attn.v_proj)]))
         self.out = pack(attn.o_proj.weight)
         mlp = layer.mlp
@@ -132,14 +133,26 @@ class NativeDraftDecode:
         up = predictor.mixer.input_mix_weight_up.weight
         self.final_up = up.reshape(4,128,16,16,8,2).permute(1,0,3,4,2,5).contiguous()
 
-    def __call__(self, hidden, embeddings, positions, graph, chosen=None):
+    def mix(self, rows):
+        if rows == 1:
+            return self.p.ops.mix
+        if rows == 2:
+            return self.hc_pair
+        if rows not in self.hc_rows:
+            from qwen4_mtp_rows import NativeRowsHC
+            self.hc_rows[rows] = NativeRowsHC(self.p.ops, rows)
+        return self.hc_rows[rows]
+
+    def __call__(self, hidden, embeddings, positions, graph, chosen=None, *, multi=False):
+        """The last row's output; with ``multi``, also its multi-stream hidden state
+        (the input of the final mixer), which chained drafts take as the next hidden."""
         p, rows = self.p, embeddings.size(1)
         ops, attn = p.ops, p.layer.self_attn
         eps = p.config.rms_norm_eps
         residual = self.fc_hidden(rms(hidden,p.hidden_norm,eps).unflatten(-1,(4,2048)))
         common = self.fc_embedding(rms(embeddings,p.embedding_norm,eps))
         x = (residual+common.unsqueeze(-2)).flatten(-2)
-        mix = self.hc_pair if rows==2 else ops.mix
+        mix = self.mix(rows)
         normalized, residual, inject = mix(self.attn_hc, x)
         query, gate = ops.attention_inputs(attn, normalized, graph.rope, positions, graph.keys, graph.values,
                                           qkv=self.qkv)
@@ -165,10 +178,10 @@ class NativeDraftDecode:
             value, _ = dense_causal_attention(attn,query,gate,graph.keys,graph.values,
                                                graph.slots[None,:]>pos[:,None])
             # The reference helper includes the BF16 output projection.
-            return self.finish(value,residual,inject)
-        return self.finish(self.out(value),residual,inject)
+            return self.finish(value,residual,inject,multi=multi)
+        return self.finish(self.out(value),residual,inject,multi=multi)
 
-    def finish(self, x, residual, inject):
+    def finish(self, x, residual, inject, *, multi=False):
         p, ops = self.p, self.p.ops
         combined,norm = ops.combine_norm(self.mlp_hc,residual,x,inject)
         inp,residual,inject = ops.mix(self.mlp_hc,combined,norm)
@@ -176,7 +189,7 @@ class NativeDraftDecode:
         low = torch.nn.functional.silu(self.final_down(norm)*.25)
         output = final.new_empty((1,1,2048))
         ops.hc_up(low,self.final_up,norm,ops.sigmoid_lut,output)
-        return output[:, -1]
+        return (output[:, -1], final) if multi else output[:, -1]
 
 
 @dataclass
@@ -243,7 +256,7 @@ class DraftSession:
 
 
 class DraftGraph:
-    """Retain draft KV at fixed addresses for one or two inputs."""
+    """Retain draft KV at fixed addresses for one to four inputs."""
     def __init__(self, predictor, capacity, screen, *, workspace=None, graph_pool=None):
         self.predictor, self.screen = predictor, screen
         indexer = predictor.layer.self_attn.indexer
@@ -273,8 +286,8 @@ class DraftGraph:
             raw = table.src.tensor(table.name(0))
             if raw.dtype == table.dtype == torch.bfloat16 and raw.is_contiguous():
                 self.embedding_table = raw
-                self.embedding_ids = torch.empty(2, dtype=torch.long)
-                self.embedding_host = torch.empty((2,raw.size(1)),dtype=raw.dtype,pin_memory=True)
+                self.embedding_ids = torch.empty(4, dtype=torch.long)
+                self.embedding_host = torch.empty((4,raw.size(1)),dtype=raw.dtype,pin_memory=True)
 
     def set_position_base(self, base):
         if base==self.rope_base:
@@ -312,8 +325,9 @@ class DraftGraph:
         rows = embeddings.size(1)
         positions = self.position+self.slots[:rows]
         if not self.sparse and p.decode is not None:
-            output = p.decode(hidden,embeddings,positions,self)
-            return self.screen(output) if self.screen is not None else project_head(output,p.head).argmax(-1)
+            output, multi = p.decode(hidden,embeddings,positions,self,multi=True)
+            token = self.screen(output) if self.screen is not None else project_head(output,p.head).argmax(-1)
+            return token, multi
         x = p.merge_hidden(hidden,embeddings)
         block = p.layer.self_attn
         normalized,residual,inject = p.layer.attn_hyper_connection(x)
@@ -338,8 +352,10 @@ class DraftGraph:
             probabilities = dots.masked_fill(future,float("-inf")).softmax(-1,dtype=torch.float32).to(query.dtype)
             value = (probabilities @ self.values).reshape(1,rows,4096)
             value = value*gate.reshape_as(value).sigmoid()
-        output = p.finish_layer(residual,inject,block.o_proj(value))[:,-1]
-        return self.screen(output) if self.screen is not None else project_head(output,p.head).argmax(-1)
+        output, multi = p.finish_layer(residual,inject,block.o_proj(value),multi=True)
+        output = output[:,-1]
+        token = self.screen(output) if self.screen is not None else project_head(output,p.head).argmax(-1)
+        return token, multi[:,-1:]
 
     def capture(self, rows):
         p = self.predictor
@@ -347,20 +363,20 @@ class DraftGraph:
         embeddings = self.keys.new_zeros((1, rows, p.config.hidden_size))
         graph = torch.xpu.XPUGraph()
         with torch.xpu.graph(graph, pool=self.graph_pool):
-            output = self.forward(hidden, embeddings)
-        self.graphs[rows] = graph, hidden, embeddings, output
+            output, multi = self.forward(hidden, embeddings)
+        self.graphs[rows] = graph, hidden, embeddings, output, multi
 
-    def warmup(self):
+    def warmup(self, rows=2):
         self.position.zero_()
-        for rows in (1, 2):
+        for rows in range(1, max(rows, 2)+1):
             self.capture(rows)
             self.graphs[rows][0].replay()
         torch.xpu.current_stream(self.predictor.device).synchronize()
 
     def proposal(self, hidden, following_ids):
         rows = len(following_ids)
-        if rows not in (1,2) or self.length+rows>self.capacity or hidden.size(1)!=rows:
-            raise ValueError("draft graph needs one or two aligned hidden rows within its capacity")
+        if not 1<=rows<=4 or self.length+rows>self.capacity or hidden.size(1)!=rows:
+            raise ValueError("draft graph needs one to four aligned hidden rows within its capacity")
         self.position.fill_(self.length)
         # The tied checkpoint table lives on the host. Stage its selected
         # rows before capture rather than reading IDs back from the device.
@@ -373,10 +389,25 @@ class DraftGraph:
             embeddings = self.predictor.embeddings(torch.tensor([following_ids])).to(hidden.device)
         if rows not in self.graphs:
             self.capture(rows)
-        graph,model_input,staged,output = self.graphs[rows]
+        graph,model_input,staged,output,_ = self.graphs[rows]
         model_input.copy_(hidden)
         staged.copy_(embeddings,non_blocking=True)
         graph.replay()
         token = self.screen.resolve(output) if self.screen is not None else int(output)
         self.length += rows
         return token
+
+    def chain(self, hidden, following_ids, count):
+        """Propose ``count`` tokens. The first follows the target's hidden rows; each later
+        one follows the draft's own multi-stream hidden state and the token before it.
+        Only the target's rows stay in the draft cache."""
+        tokens = [self.proposal(hidden, following_ids)]
+        committed = self.length
+        multi = self.graphs[len(following_ids)][4]
+        try:
+            while len(tokens) < count and self.length < self.capacity:
+                tokens.append(self.proposal(multi, [tokens[-1]]))
+                multi = self.graphs[1][4]
+        finally:
+            self.length = committed
+        return tokens + tokens[-1:] * (count - len(tokens))

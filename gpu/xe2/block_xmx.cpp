@@ -100,6 +100,11 @@ extern "C" int qwen4_w8_hc_up_mix_g32_pair(sycl::queue *q, const bf16 *low, cons
     return hc_up_mix<32,2>(q, low, weight, scales, norm, lut, out, err, n);
 }
 
+extern "C" int qwen4_w8_hc_up_mix_g32_three(sycl::queue *q, const bf16 *low, const int8_t *weight,
+        const bf16 *scales, const bf16 *norm, const uint16_t *lut, bf16 *out, char *err, size_t n) {
+    return hc_up_mix<32,3>(q,low,weight,scales,norm,lut,out,err,n);
+}
+
 extern "C" int qwen4_w8_hc_up_mix_g32_four(sycl::queue *q, const bf16 *low, const int8_t *weight,
         const bf16 *scales, const bf16 *norm, const uint16_t *lut, bf16 *out, char *err, size_t n) {
     return hc_up_mix<32,4>(q,low,weight,scales,norm,lut,out,err,n);
@@ -108,8 +113,9 @@ extern "C" int qwen4_w8_hc_up_mix_g32_four(sycl::queue *q, const bf16 *low, cons
 extern "C" int qwen4_hc_final_batch(sycl::queue *q, const bf16 *low, const bf16 *weight,
         const bf16 *norm, const uint16_t *lut, bf16 *out, size_t rows, char *err, size_t n) {
     if (rows==2) return hc_up_mix<128,2,bf16>(q,low,weight,nullptr,norm,lut,out,err,n);
+    if (rows==3) return hc_up_mix<128,3,bf16>(q,low,weight,nullptr,norm,lut,out,err,n);
     if (rows==4) return hc_up_mix<128,4,bf16>(q,low,weight,nullptr,norm,lut,out,err,n);
-    std::snprintf(err,n,"final HC accepts two or four rows");
+    std::snprintf(err,n,"final HC accepts two to four rows");
     return 1;
 }
 

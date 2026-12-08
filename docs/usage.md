@@ -30,7 +30,7 @@ With `--text`, `--stream` prints the answer as it is generated and `--json` prin
 | `--stop TEXT` | none | Stop before this text; repeat for several. |
 | `--ignore-eos` | off | Keep generating past the end-of-answer token. |
 | `--image FILE` | none | Include an image in the first message (repeatable); use with `--chat` or `--interactive`. |
-| `--mtp` | off | Multi-token prediction: faster greedy text generation (about 15% with prompts up to 2,048 tokens; longer prompts gain little and can be slower). Used for requests that may generate at least 64 tokens; shorter ones run without it. The output is the same as without it. |
+| `--mtp [N]` | off | Multi-token prediction: faster greedy text generation (about 15% with prompts up to 2,048 tokens; longer prompts gain little and can be slower). `N` (1 to 3, default 3) is how many tokens are guessed per step. More guesses pay off on predictable text: code generates at 178 token/s with 1, 199 with 2 and 222 with 3, against 136 without MTP; on prose the guesses miss, MTP switches itself off and the speed stays within about 1% of no MTP. Prompts over 2,048 tokens use one guess. Used for requests that may generate at least 64 tokens; shorter ones run without it. The output is the same as without it. |
 
 The command line does not think before answering. For thinking, use the server with `reasoning_effort` (see [HTTP API](http-api.md)).
 

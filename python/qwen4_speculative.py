@@ -1,6 +1,7 @@
 """Greedy generation with the checkpoint's MTP layer and reversible verification."""
 from collections import OrderedDict, deque
 import ctypes as c
+import sys
 
 import torch
 
@@ -10,11 +11,15 @@ from qwen4_mtp_graph import make_speed_pair
 
 
 class SpeculativeDecoder:
-    def __init__(self,engine,kernel):
-        self.engine, self.kernel = engine, kernel
+    def __init__(self,engine,kernel,drafts=1):
+        if not 1<=drafts<=3:
+            raise ValueError("MTP proposes one to three draft tokens")
+        self.engine, self.kernel, self.draft_count = engine, kernel, drafts
+        self.refused = False
         self.predictor = DraftPredictor(engine.source,engine.model,engine.head,engine.ops,kernel)
-        self.warm_targets, self.warm_drafts, self.warm_rounds = {}, {}, {}
+        self.warm_targets, self.warm_drafts, self.warm_rounds, self.warm_rows = {}, {}, {}, {}
         self.graphs = OrderedDict()
+        self.rows_graphs, self.rows_refused = OrderedDict(), set()
         self.drafts = OrderedDict()
         self.mapped_embeddings = None
         self.draft_window = 256 if getattr(engine.ops,"native_weighted_pair",None) is not None else 0
@@ -37,6 +42,20 @@ class SpeculativeDecoder:
                                fuse_final=fuse_residuals and hasattr(ops.library, "qwen4_hc_final_batch"),
                                workspace=workspace, graph_pool=graph_pool, screen=screen)
 
+    def _rows_target(self, seed, history, *, workspace=None, graph_pool=None):
+        """The verification graph for several drafts, or None where only one is supported."""
+        if self.draft_count==1 or seed.capacity>self.engine.dense_budget:
+            return None
+        from qwen4_mtp_rows import TargetRowsGraph
+        try:
+            return TargetRowsGraph(seed, self.engine.head, history, self.engine.shared, self.draft_count+1,
+                                   track_index=self.engine.sparse, workspace=workspace, graph_pool=graph_pool)
+        except ValueError as error:
+            if not self.refused:
+                print(f"MTP: one draft per step at {seed.capacity} slots ({error})", file=sys.stderr, flush=True)
+                self.refused = True
+            return None
+
     def warmup(self, cache, history):
         engine = self.engine
         # Keep the real 64-slot attention shapes used by the paired arithmetic.
@@ -49,18 +68,25 @@ class SpeculativeDecoder:
             self.mapped_embeddings = MappedDraftEmbeddings.create(self.predictor)
             if self.mapped_embeddings is not None:
                 round_pool = torch.xpu.graph_pool_handle()
-        target_workspace = draft_workspace = None
+        target_workspace = draft_workspace = rows_workspace = None
+        rows_pool = torch.xpu.graph_pool_handle() if self.draft_count>1 else None
         for capacity in sizes:
             seed = self._prefix(capacity, cache, history)
+            rows = self._rows_target(seed, history, workspace=rows_workspace, graph_pool=rows_pool)
+            if rows is not None:
+                rows.step(history + [0]*rows.rows, force_reject=True)
+                rows.reset(seed, history)
+                rows_workspace = rows_workspace or rows.cache
+                self.warm_rows[capacity] = rows
             target = self._target(seed, history, workspace=target_workspace, graph_pool=target_pool)
             target.step(history + [0, 0], force_reject=True)
             draft = DraftGraph(self.predictor, capacity, engine.screen_head,
                                workspace=draft_workspace, graph_pool=draft_pool)
-            draft.warmup()
+            draft.warmup(self.draft_count+1)
             if target_workspace is None:
                 target_workspace, draft_workspace = target.cache, draft
             self.warm_targets[capacity], self.warm_drafts[capacity] = target, draft
-            if round_pool is not None:
+            if round_pool is not None and rows is None:
                 target.reset(seed,history,wait=False)
                 self.warm_rounds[capacity] = SpeculativeRound(
                     target,draft,self.mapped_embeddings,history,round_pool)
@@ -74,6 +100,11 @@ class SpeculativeDecoder:
 
     def request(self, run, cache, history, residual, first, *, prefilled=None):
         capacity = run.positions.numel()
+        rows = self._rows_for(capacity, cache, history)
+        if rows is not None:
+            return self._draft_request(rows, capacity, history, residual, first, prefilled,
+                                       lambda target, draft, hidden, **kw: ChainRequest(
+                                           target, draft, history, hidden, first, self.draft_count))
         target = self.warm_targets.get(capacity)
         if target is None:
             target = self.graphs.get(capacity)
@@ -86,7 +117,32 @@ class SpeculativeDecoder:
             target.reset_cache(cache,len(history),wait=False)
         if capacity in self.graphs:
             self.graphs.move_to_end(capacity)
+        return self._draft_request(target, capacity, history, residual, first, prefilled,
+                                   lambda target, draft, hidden, **kw: SpeculativeRequest(
+                                       target, draft, history, hidden, first, **kw))
 
+    def _rows_for(self, capacity, cache, history):
+        """A verification graph for several drafts at this capacity, reset to the history."""
+        if self.draft_count==1 or capacity>self.engine.dense_budget or len(history)+self.draft_count+1>capacity:
+            return None
+        rows = self.warm_rows.get(capacity) or self.rows_graphs.get(capacity)
+        if rows is None:
+            if capacity in self.rows_refused:
+                return None
+            if len(self.rows_graphs)>=2:
+                self.rows_graphs.popitem(last=False)
+            rows = self._rows_target(self._prefix(capacity, cache, history), history)
+            if rows is None:
+                self.rows_refused.add(capacity)
+                return None
+            self.rows_graphs[capacity] = rows
+        else:
+            rows.reset_cache(cache,len(history),wait=False)
+        if capacity in self.rows_graphs:
+            self.rows_graphs.move_to_end(capacity)
+        return rows
+
+    def _draft_request(self, target, capacity, history, residual, first, prefilled, make):
         base = 0
         draft_capacity = capacity
         room = capacity-len(history)
@@ -105,8 +161,7 @@ class SpeculativeDecoder:
         draft.set_position_base(base)
         if prefilled is not None:
             draft.reset(prefilled)
-            return SpeculativeRequest(target,draft,history,residual,first,
-                                      fused=self.warm_rounds.get(capacity))
+            return make(target,draft,residual,fused=self.warm_rounds.get(capacity))
         retained = self.predictor.session(storage=(draft.keys,draft.values))
         if len(history)>1:
             if draft.sparse:
@@ -120,7 +175,7 @@ class SpeculativeDecoder:
                 retained.append(residual[:,base:-1],history[base+1:],position_delta=base,
                                 cache_only=True,seed_index=False)
         draft.reset(retained)
-        return SpeculativeRequest(target,draft,history,residual[:,-1:],first,bounded=bool(base))
+        return make(target,draft,residual[:,-1:],bounded=bool(base))
 
 
 class MappedDraftEmbeddings:
@@ -272,6 +327,44 @@ class SpeculativeRequest:
         else:
             self.hidden = self.target.residual[:,:1]
             self.following = [next_token]
+        return self.following[:]
+
+    def commit(self, session):
+        if self.verified:
+            session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens)
+            session.cached = self.history
+
+
+class ChainRequest:
+    """Verify a chain of drafts per step; the accepted prefix and the target's next token commit."""
+    # Mean accepted drafts per step below which a step costs more than the single steps
+    # it replaces: about 0.92 (two drafts) and 1.21 (three) on the B70, with a margin.
+    BREAK_EVEN = {2: 1.0, 3: 1.3}
+
+    def __init__(self, target, draft, history, hidden, first, drafts):
+        self.target, self.draft, self.drafts = target, draft, drafts
+        self.history = history.copy()
+        self.prefix_tokens = len(history)
+        self.hidden, self.following = hidden, [first]
+        self.recent = deque(maxlen=8)
+        self.verified = self.accepted = 0
+
+    @property
+    def low_acceptance(self):
+        if len(self.recent)==8:
+            return sum(self.recent) < self.BREAK_EVEN[self.drafts]*8
+        return len(self.recent)>=4 and not any(self.recent)
+
+    def step(self, current, remaining=None):
+        proposals = self.draft.chain(self.hidden, self.following, self.drafts)
+        accepted, next_token = self.target.step(self.history+[current]+proposals)
+        self.history.append(current)
+        self.history.extend(proposals[:accepted])
+        self.verified += 1
+        self.accepted += accepted
+        self.recent.append(accepted)
+        self.hidden = self.target.residual[:, :accepted+1]
+        self.following = proposals[:accepted]+[next_token]
         return self.following[:]
 
     def commit(self, session):

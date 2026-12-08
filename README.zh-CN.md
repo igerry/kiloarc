@@ -88,7 +88,7 @@ print(reply.choices[0].message.content)
 - `--max-num-seqs 4`：同时处理多少个 HTTP 请求（默认 8），其余的排队等待。每个进行中的请求都要占一份上下文显存。
 - `--api-key KEY`：每个请求都要带 `Authorization: Bearer KEY`。
 - `--reasoning-effort high`：默认先思考再回答。请求里也可以设 `reasoning_effort`，思考内容放在 `reasoning_content` 里返回。
-- `--mtp`：贪心生成纯文本时更快，输出和不加时相同。提示超过 2,048 token 时快不了多少，还可能更慢。
+- `--mtp [N]`：贪心生成纯文本时更快，输出和不加时相同；每步猜 `N`（1 到 3，默认 3）个 token，代码这类好猜的文本受益最大。提示超过 2,048 token 时快不了多少，还可能更慢。
 - `--temperature 0.7 --seed 1`：采样生成，而不是贪心。
 - `--image photo.jpg`：针对一张图片提问（配合 `--chat --text '...'`）。
 - `kiloarc --help` 列出全部选项。

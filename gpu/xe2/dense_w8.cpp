@@ -235,6 +235,12 @@ extern "C" int qwen4_w8_hc_down_staged_pair(sycl::queue *q, const bf16 *x, const
     return hc_down_staged<2>(q,x,weight,scales,inject_weight,silu_lut,dots,low,inject,err,n);
 }
 
+extern "C" int qwen4_w8_hc_down_staged_three(sycl::queue *q, const bf16 *x, const int8_t *weight,
+        const bf16 *scales, const bf16 *inject_weight, const bf16 *silu_lut,
+        float *dots, bf16 *low, bf16 *inject, char *err, size_t n) {
+    return hc_down_staged<3>(q,x,weight,scales,inject_weight,silu_lut,dots,low,inject,err,n);
+}
+
 extern "C" int qwen4_w8_hc_down_staged_four(sycl::queue *q, const bf16 *x, const int8_t *weight,
         const bf16 *scales, const bf16 *inject_weight, const bf16 *silu_lut,
         float *dots, bf16 *low, bf16 *inject, char *err, size_t n) {
@@ -268,11 +274,14 @@ ESIMD_INLINE es::simd<bf16,16> convolve_tile(es::simd<bf16,16> input, bf16 *stat
     return output;
 }
 
-template<int M, unsigned Group=128, unsigned FixedCols=0, typename Output=bf16, bool Convolve=false, typename Code=int8_t, bool LoopTokens=false, bool PackedA=false>
+// Journal: the convolution of `tokens` consecutive positions of one request. Each
+// channel keeps 3+tokens taps; the first window starts at tap *journal_start.
+template<int M, unsigned Group=128, unsigned FixedCols=0, typename Output=bf16, bool Convolve=false, typename Code=int8_t, bool LoopTokens=false, bool PackedA=false, bool Journal=false>
 static void submit(sycl::queue &q, const Code *weight, const bf16 *scales, const bf16 *x,
                    Output *out, size_t tokens, size_t rows, size_t cols,
                    bf16 *state=nullptr, const bf16 *conv_weight=nullptr, const uint16_t *silu=nullptr, int64_t *length=nullptr, const uint8_t *accepted=nullptr,
-                   std::array<bf16 *,4> request_states={}, std::array<int64_t *,4> request_lengths={}) {
+                   std::array<bf16 *,4> request_states={}, std::array<int64_t *,4> request_lengths={},
+                   const int64_t *journal_start=nullptr) {
     constexpr unsigned width=16, group=Group;
     const unsigned groups=(FixedCols ? FixedCols : cols)/group;
     const unsigned parts=sycl::min(groups,8u);
@@ -352,6 +361,21 @@ static void submit(sycl::queue &q, const Code *weight, const bf16 *scales, const
                 es::simd<bf16,64> history, conv_kernel;
                 es::simd<uint32_t,width> tap_offsets(0,5*sizeof(uint16_t));
                 uint16_t *journal = nullptr;
+                const unsigned stride=Journal ? unsigned(tokens)+3 : 5;
+                es::simd<uint32_t,width> journal_offsets(0,stride*sizeof(uint16_t));
+                if constexpr (Convolve && Journal) {
+                    static_assert(M==4 && FixedCols==2048);
+                    if (tile<8192/width) {
+                        journal=reinterpret_cast<uint16_t *>(state)+tile*width*stride;
+                        const unsigned offset=unsigned(*journal_start);
+                        #pragma unroll
+                        for (unsigned tap=0;tap<4;++tap) {
+                            auto bits=es::gather<uint16_t,width>(journal+offset+tap,journal_offsets);
+                            history.template select<width,4>(tap)=bits.template bit_cast_view<bf16>().read();
+                        }
+                        conv_kernel=es::block_load<bf16,64>(conv_weight+tile*width*4);
+                    }
+                }
                 if constexpr (Convolve && M==2) {
                     if (tile<8192/width) {
                         journal=reinterpret_cast<uint16_t *>(state)+tile*width*5;
@@ -372,6 +396,24 @@ static void submit(sycl::queue &q, const Code *weight, const bf16 *scales, const
                         if (tile<8192/width) {
                             size_t offset=tile*width*4;
                             result=convolve_tile(result,state+offset,conv_weight+offset,silu);
+                        }
+                    } else if constexpr (Convolve && Journal) {
+                        if (journal) {
+                            result=convolve_window(result,history,conv_kernel,silu);
+                            // Journal tap j holds sequence element j+1 of (old window, inputs):
+                            // each row adds its oldest retained tap, the last row all four.
+                            if (m+1<tokens) {
+                                auto tap=history.template select<width,4>(0).read();
+                                es::scatter<uint16_t,width>(journal+m,journal_offsets,
+                                                            tap.template bit_cast_view<uint16_t>().read());
+                            } else {
+                                #pragma unroll
+                                for (unsigned k=0;k<4;++k) {
+                                    auto tap=history.template select<width,4>(k).read();
+                                    es::scatter<uint16_t,width>(journal+m+k,journal_offsets,
+                                                                tap.template bit_cast_view<uint16_t>().read());
+                                }
+                            }
                         }
                     } else if constexpr (Convolve && M==4) {
                         static_assert(FixedCols==2048);
@@ -422,6 +464,23 @@ extern "C" int qwen4_w8_project_conv_pair(sycl::queue *q, const int8_t *w, const
         const uint8_t *accepted, bf16 *out, char *err, size_t n) {
     try {
         submit<2,32,2048,bf16,true>(*q,w,scale,x,out,2,12352,2048,journal,conv_weight,silu,nullptr,accepted);
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(err,n,"%s",ex.what());
+        return 1;
+    }
+}
+
+// Two to four consecutive positions of one request. `journal` holds 3+rows taps per
+// channel; the window of the first position starts at tap *start.
+extern "C" int qwen4_w8_project_conv_rows(sycl::queue *q, const int8_t *w, const bf16 *scale,
+        const bf16 *x, bf16 *journal, const bf16 *conv_weight, const uint16_t *silu,
+        const int64_t *start, bf16 *out, size_t rows, char *err, size_t n) {
+    try {
+        if (rows<2 || rows>4)
+            throw std::invalid_argument("DeltaNet verification projection needs two to four positions");
+        submit<4,32,2048,bf16,true,int8_t,false,false,true>(*q,w,scale,x,out,rows,12352,2048,journal,conv_weight,
+                                                        silu,nullptr,nullptr,{},{},start);
         return 0;
     } catch (const std::exception &ex) {
         std::snprintf(err,n,"%s",ex.what());

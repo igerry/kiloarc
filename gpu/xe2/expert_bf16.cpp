@@ -197,6 +197,12 @@ extern "C" int qwen4_gate_xmx_shared_down_pair(sycl::queue *q, const bf16 *x, co
     return gate_xmx<bf16,2>(q,x,ids,packets,act,2,err,n,shared_input,weight,scales,out);
 }
 
+extern "C" int qwen4_gate_xmx_shared_down_three(sycl::queue *q, const bf16 *x, const int64_t *ids,
+        const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight,
+        const bf16 *scales, bf16 *out, char *err, size_t n) {
+    return gate_xmx<bf16,3>(q,x,ids,packets,act,3,err,n,shared_input,weight,scales,out);
+}
+
 extern "C" int qwen4_gate_xmx_shared_down_four(sycl::queue *q, const bf16 *x, const int64_t *ids,
         const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight,
         const bf16 *scales, bf16 *out, char *err, size_t n) {
@@ -572,6 +578,11 @@ extern "C" int qwen4_gate_xmx_shared_down_pair_##SUFFIX(sycl::queue *q, const bf
         const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
         const bf16 *scales, bf16 *out, char *err, size_t n) { \
     return gate_xmx<bf16,2,F>(q,x,ids,packets,act,2,err,n,shared_input,weight,scales,out); \
+} \
+extern "C" int qwen4_gate_xmx_shared_down_three_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
+        const bf16 *scales, bf16 *out, char *err, size_t n) { \
+    return gate_xmx<bf16,3,F>(q,x,ids,packets,act,3,err,n,shared_input,weight,scales,out); \
 } \
 extern "C" int qwen4_gate_xmx_shared_down_four_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
         const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
