@@ -26,14 +26,14 @@ class BatchedDecode:
         self.samplers = tuple(samplers) if samplers is not None else None
         self.small_sampler = small_sampler
         self.rows = len(self.runs)
-        if self.rows not in (2,4) or not all(self.supports(run) for run in self.runs):
-            raise ValueError("shared-weight decode requires two or four compatible W8 requests")
+        if self.rows not in (2,3,4) or not all(self.supports(run) for run in self.runs):
+            raise ValueError("shared-weight decode requires two to four compatible W8 requests")
         one = self.runs[0]
         if any(run.model is not one.model or run.ops is not one.ops for run in self.runs):
             raise ValueError("requests in a batch must share model weights and runtime")
         self.model, self.ops = one.model, one.ops
         self.layers, self.head = one.mlp, one.output_head
-        suffix = "_pair" if self.rows==2 else "_four"
+        suffix = {2:"_pair",3:"_three",4:"_four"}[self.rows]
         lib = self.ops.library
         self.hc_down = self.ops.bind(getattr(lib,"qwen4_w8_hc_down_staged"+suffix),8)
         self.hc_up = self.ops.bind(getattr(lib,"qwen4_w8_hc_up_mix_g32"+suffix),6)
@@ -170,6 +170,7 @@ class BatchedDecode:
             else:
                 x,norm = self.ops.residual(residual,value,inject),None
         block = self.model.hyper_connection_mixer
+        self.residual = x
         low = torch.nn.functional.silu(block.input_mix_weight_down(norm)*.25)
         mixed = norm.new_empty((1,self.rows,2048))
         self.hc_final(low,self.ops.hc_up_weights[block],norm,self.ops.sigmoid_lut,mixed,tokens=self.rows)
@@ -272,10 +273,10 @@ class BatchWorker:
                 count = min(4,len(self.prefills))
                 return True,[self.prefills.popleft() for _ in range(count)]
             if not self.closed and self.active>=2:
-                desired = 4 if self.active>=4 else 2
+                desired = min(self.active,4)
                 self.condition.wait_for(
                     lambda: self.closed or self.active<desired or len(self.pending)>=desired,timeout=.0006)
-            count = 4 if len(self.pending)>=4 else 2 if len(self.pending)>=2 else 1
+            count = min(len(self.pending),4)
             return False,[self.pending.popleft() for _ in range(count)]
 
     def _execute_prefill(self, tasks):
@@ -311,6 +312,8 @@ class BatchWorker:
         graph = self.graphs[key]
         winners = graph.replay([s.cached for s in sessions], tokens)
         for row,(session,token) in enumerate(zip(sessions,tokens,strict=True)):
+            if session.mtp_resume is not None:
+                session.mtp_resume.record(graph.residual[:,row:row+1],winners[row])
             session.cached.append(token)
             session.last_hidden = graph.hidden[:,row]
             session.batched_steps += 1

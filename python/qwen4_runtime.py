@@ -124,7 +124,7 @@ class TextOutput:
 class ShortTextGraph:
     """Replays the regular short prefill, with session-owned snapshots of its state."""
 
-    def __init__(self, engine, ids):
+    def __init__(self, engine, ids, *, keep_mixer_input=False):
         self.engine = engine
         length = len(ids)
         run = engine.shared
@@ -134,10 +134,18 @@ class ShortTextGraph:
         self.host_ids = torch.empty((1, length), dtype=torch.long, pin_memory=True)
         self.selection = engine.short_indices(length)
         self.stage(ids)
-        self.forward()
-        self.graph = torch.xpu.XPUGraph()
-        with torch.xpu.graph(self.graph):
-            self.result = self.forward()
+        # MTP drafts start from the input of the final mixer; the graph keeps a copy.
+        self.mixer_input = None
+        handle = (engine.model.hyper_connection_mixer.register_forward_pre_hook(self._keep)
+                  if keep_mixer_input else None)
+        try:
+            self.forward()
+            self.graph = torch.xpu.XPUGraph()
+            with torch.xpu.graph(self.graph):
+                self.result = self.forward()
+        finally:
+            if handle is not None:
+                handle.remove()
         self.cache_tensors = {}
         for layer in self.result.cache.layers:
             for value in vars(layer).values():
@@ -145,6 +153,9 @@ class ShortTextGraph:
                 for tensor in fields:
                     if torch.is_tensor(tensor):
                         self.cache_tensors[id(tensor)] = tensor
+
+    def _keep(self, _module, inputs):
+        self.mixer_input = inputs[0].clone()
 
     def stage(self, ids):
         self.inputs.stage(ids)
@@ -363,15 +374,33 @@ class TextEngine:
             primer = self.model(input_ids=torch.tensor([PROMPT],device=self.device), use_cache=True)
             self.shared = ShortDecode(self.model,self.head,primer.cache,self.dense_budget,self.ops)
 
+    def short_graph(self, length, visual=None):
+        """Whether prefill replays a captured short-prompt graph for this request."""
+        return self.short_graphs is not None and visual is None and 1 <= length <= min(16,self.capacity)
+
     def prefill(self, ids, visual=None, *, attention=None, packed_owner=None,
-                capture_short=True, decode_kv=None):
+                capture_short=True, decode_kv=None, mixer_hook=None):
+        """``mixer_hook`` sees the input of the final mixer, as a forward pre-hook would."""
         self.prepare()
         length = len(ids)
-        if capture_short and self.short_graphs is not None and visual is None and 1 <= length <= min(16,self.capacity):
+        if capture_short and self.short_graph(length, visual):
             graph = self.short_graphs.get(length)
-            if graph is None:
-                graph = self.short_graphs[length] = ShortTextGraph(self, ids)
-            return graph.prefill(ids)
+            if graph is None or (mixer_hook is not None and graph.mixer_input is None):
+                keep = self.mtp_kernel is not None or mixer_hook is not None
+                graph = self.short_graphs[length] = ShortTextGraph(self, ids, keep_mixer_input=keep)
+            result = graph.prefill(ids)
+            if mixer_hook is not None:
+                mixer_hook(None, (graph.mixer_input.clone(),))
+            return result
+        handle = (None if mixer_hook is None
+                  else self.model.hyper_connection_mixer.register_forward_pre_hook(mixer_hook))
+        try:
+            return self._prefill(ids, visual, attention=attention, packed_owner=packed_owner, decode_kv=decode_kv)
+        finally:
+            if handle is not None:
+                handle.remove()
+
+    def _prefill(self, ids, visual, *, attention, packed_owner, decode_kv):
         if self.sparse:
             cache, last = self.append_sparse(ids,visual=visual,attention=attention,
                                              packed_owner=packed_owner,decode_kv=decode_kv)
@@ -447,6 +476,8 @@ class TextSession:
         self.decode_token = self.decode_ready = None
         self.sample_logits = self.sample_host = None
         self.controls, self.control_features, self.control_buffers = None, Features(), None
+        self.spare_uniforms = deque()
+        self.mtp_resume = self.pending_residual = None
         self.token_logprobs = []
 
     def invalidate(self):
@@ -474,6 +505,7 @@ class TextSession:
                          and self.defer_index == defer_index and self.use_dense_av == (not mtp))
         attention = self.run.attention if reuse_buffers else None
         decode_kv = None
+        short = False
         if reused == len(ids):
             cache = self.run.cache if reuse_buffers else self._cache_prefix(reused)
         elif reused:
@@ -513,13 +545,12 @@ class TextSession:
                     residual[:,offset:end].copy_(rows)
                 offset = end
 
-            handle = engine.model.hyper_connection_mixer.register_forward_pre_hook(
-                capture if draft is None else draft.capture)
-            try:
-                cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,
-                                                         capture_short=False,decode_kv=decode_kv)
-            finally:
-                handle.remove()
+            # A short prompt replays the same captured graph as without MTP. Its
+            # compressed index is deferred, which only a deferring decoder accepts.
+            short = engine.short_graph(len(ids),visual) and (defer_index or not engine.defer_index)
+            cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,capture_short=short,
+                                                     decode_kv=decode_kv,
+                                                     mixer_hook=capture if draft is None else draft.capture)
             prefilled = None
             if draft is not None:
                 residual, prefilled = draft.finish()
@@ -548,6 +579,9 @@ class TextSession:
             for i,attn in self.run.attention.items():
                 layer = self.run.cache.layers[i]
                 layer.keys,layer.values = attn.keys[:,:,:len(ids)],attn.values[:,:,:len(ids)]
+            if short:
+                # The verification graphs read the prompt's index from the cache.
+                self._cache_prefix(len(ids))
         self.cached, self.sampling, self.visual_id = ids.copy(), sampling, visual_id
         self.control_features = self.features
         self.rope_delta = delta
@@ -657,6 +691,11 @@ class TextSession:
                 next_id = int(self.sampling.select(self.sample_logits, self.uniform,
                                                    small_sampler=self.engine.small_sampler))
         self.last_hidden = self.run.final_hidden
+        if self.mtp_resume is not None:
+            if next_id is None:
+                self.pending_residual = self.run.final_residual.clone()
+            else:
+                self.mtp_resume.record(self.run.final_residual,next_id)
         self.cached.append(token)
         return next_id
 
@@ -664,7 +703,8 @@ class TextSession:
         self.mtp_seed = None
         if self.speculation is not None:
             self.speculation.commit(self)
-            self.mtp_verified,self.mtp_accepted = self.speculation.verified,self.speculation.accepted
+            self.mtp_verified += self.speculation.verified
+            self.mtp_accepted += self.speculation.accepted
             self.speculation = None
         if not resume:
             return
@@ -677,12 +717,34 @@ class TextSession:
         self.graph = None
         self.decode_revision += 1
 
+    def _draw(self, rng):
+        """The request's next uniform number: first those MTP drew but did not use."""
+        if self.spare_uniforms:
+            return self.spare_uniforms.popleft()
+        return min(rng.random(),1-2**-24)
+
     def _next(self, token, remaining, sampling, rng, worker):
         engine = self.engine
+        if (self.mtp_resume is not None and self.speculation is None and engine.active_requests<=1
+                and remaining>=engine.mtp_drafts+1):
+            # Alone again after concurrent requests: continue speculating from here.
+            with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
+                started = perf_counter()
+                self.speculation = engine.speculative_decoder().resume(
+                    self.run,self.cached,self.mtp_resume,token,spare=self.spare_uniforms,
+                    sampling=sampling,rng=rng,small_sampler=engine.small_sampler,rope_delta=self.rope_delta)
+                self.mtp_setup_s += perf_counter()-started
+                self.mtp_resume = None
+                if self.speculation is not None:
+                    self.mtp_stop = None
+                    return self.speculation.step(token,remaining)
         if self.mtp_seed is not None or self.speculation is not None:
             with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
+                suspended = None
                 if engine.active_requests>1:
                     self.mtp_stop = "concurrent"
+                    if self.speculation is not None:
+                        suspended = engine.speculative_decoder().suspend(self.speculation)
                 elif remaining<engine.mtp_drafts+1:
                     # A step can return every draft and the target's next token.
                     self.mtp_stop = "length"
@@ -693,22 +755,27 @@ class TextSession:
                         started = perf_counter()
                         cache,residual,prefilled = self.mtp_seed
                         self.speculation = engine.speculative_decoder().request(
-                            self.run,cache,self.cached,residual,token,prefilled=prefilled)
+                            self.run,cache,self.cached,residual,token,prefilled=prefilled,
+                            sampling=sampling,rng=rng,small_sampler=engine.small_sampler,
+                            rope_delta=self.rope_delta)
                         self.mtp_setup_s += perf_counter()-started
                         self.mtp_seed = None
-                    return self.speculation.step(token,remaining)
+                    if self.speculation is not None:
+                        return self.speculation.step(token,remaining)
+                    self.mtp_stop = "unsupported"
                 self._finish_speculation(resume=True)
+                self.mtp_resume = suspended
         # An isolated long MTP request can decode locally after fallback.
         # A queued batch would keep the last session's full KV alive while idle.
         long_speculation = self.mtp_verified and self.target_slots > engine.dense_budget
         if worker is not None and (not long_speculation or engine.active_requests>1):
             # Draw the request's random number here, in the same order as a solo request.
-            uniform = None if sampling.greedy else min(rng.random(),1-2**-24)
+            uniform = None if sampling.greedy else self._draw(rng)
             return [worker.step(self,token,uniform)]
         controlled = self.features.active
         with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
             if not sampling.greedy:
-                self.uniform.fill_(min(rng.random(),1-2**-24))
+                self.uniform.fill_(self._draw(rng))
             if controlled:
                 self.controls.advance(token, self.control_buffers)
             deferred = (engine.active_requests>1 and sampling.greedy and not controlled
@@ -721,6 +788,9 @@ class TextSession:
             # work on the ordered queue.
             self.decode_ready.synchronize()
             result = self.run.resolve((self.decode_token,None))
+            if self.mtp_resume is not None:
+                self.mtp_resume.record(self.pending_residual,result)
+                self.pending_residual = None
         return [result]
 
     def generate(self, ids, limit, sampling, *, stops=(), ignore_eos=False, visual=None,
@@ -754,7 +824,9 @@ class TextSession:
         self.mtp_setup_s,self.mtp_stop = 0.0,None
         retained = (self.run is not None and bool(self.cached) and self.visual_id is None
                     and ids[:len(self.cached)] == self.cached)
-        mtp = (engine.mtp_kernel is not None and sampling.greedy and visual is None and not retained
+        self.spare_uniforms = deque()
+        self.mtp_resume = self.pending_residual = None
+        mtp = (engine.mtp_kernel is not None and not retained
                and limit >= MTP_MIN_TOKENS and engine.active_requests<=1 and controls is None)
         stop_reason = "length"
         started = perf_counter()

@@ -10,6 +10,8 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
     Qwen4MoeModel, Qwen4MoeVisionModel, Qwen4MoeVisionRotaryEmbedding,
 )
 
+from qwen4_static import deterministic_prefill_mode
+
 
 @dataclass
 class VisionPrompt:
@@ -88,7 +90,9 @@ class VisionEncoder:
         ids = torch.tensor([prompt.ids], device=device)
         base = self.engine.model.embed_tokens(ids)
         pixels = prompt.pixels.to(device, dtype=base.dtype)
-        features = self.model(pixels, grid_thw=prompt.grids.to(device)).pooler_output
+        # Without deterministic oneDNN kernels the same image can embed differently.
+        with deterministic_prefill_mode(self.engine.deterministic):
+            features = self.model(pixels, grid_thw=prompt.grids.to(device)).pooler_output
         mask = ids == self.config.image_token_id
         if features.shape != (prompt.ids.count(self.config.image_token_id), base.size(-1)):
             raise ValueError("vision embeddings do not match the image placeholder span")

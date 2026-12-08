@@ -32,6 +32,8 @@ CASES = {
     "2 greedy + 2 sampled": [False, True, False, True],
     "4 greedy": [False] * 4,
     "2 sampled": [True] * 2,
+    "3 greedy": [False] * 3,
+    "1 greedy + 2 sampled": [False, True, True],
     "4 greedy, mixed lengths": [False] * 4,
     "2 greedy + 2 sampled, mixed lengths": [False, True, False, True],
 }

@@ -22,7 +22,7 @@ KiloArc 是专为 Intel Arc Pro B70 运行 Qwen 大模型而设计的专用推�
 | 生成速度 | **137–140 token/s** | 55 token/s |
 | 读提示速度（512 token 的提示） | **2,663 token/s** | 1,073 token/s |
 
-自带 **OpenAI 兼容的服务**（对话、补全和 Responses 接口，流式输出、工具调用、JSON 输出、思考模式），支持多人同时使用、多轮会话、图片输入，以及可选的多 token 预测（`--mtp`，提示不超过 2,048 token 时生成快约 15%，输出不变）。
+自带 **OpenAI 兼容的服务**（对话、补全和 Responses 接口，流式输出、工具调用、JSON 输出、思考模式），支持多人同时使用、多轮会话、图片输入，以及可选的多 token 预测（`--mtp`，生成代码最多快到 1.6 倍，输出不变）。
 
 ## 为什么更快
 
@@ -88,7 +88,7 @@ print(reply.choices[0].message.content)
 - `--max-num-seqs 4`：同时处理多少个 HTTP 请求（默认 8），其余的排队等待。每个进行中的请求都要占一份上下文显存。
 - `--api-key KEY`：每个请求都要带 `Authorization: Bearer KEY`。
 - `--reasoning-effort high`：默认先思考再回答。请求里也可以设 `reasoning_effort`，思考内容放在 `reasoning_content` 里返回。
-- `--mtp [N]`：贪心生成纯文本时更快，输出和不加时相同；每步猜 `N`（1 到 3，默认 3）个 token，代码这类好猜的文本受益最大。提示超过 2,048 token 时快不了多少，还可能更慢。
+- `--mtp [N]`：生成更快，输出和不加时相同（贪心，或采样时用同一个种子）；每步猜 `N`（1 到 3，默认 3）个 token，代码这类好猜的文本受益最大。提示很长时（16K token）可能慢几个百分点。
 - `--temperature 0.7 --seed 1`：采样生成，而不是贪心。
 - `--image photo.jpg`：针对一张图片提问（配合 `--chat --text '...'`）。
 - `kiloarc --help` 列出全部选项。

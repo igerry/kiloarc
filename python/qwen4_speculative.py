@@ -2,6 +2,7 @@
 from collections import OrderedDict, deque
 import ctypes as c
 import sys
+from types import SimpleNamespace
 
 import torch
 
@@ -42,13 +43,12 @@ class SpeculativeDecoder:
                                fuse_final=fuse_residuals and hasattr(ops.library, "qwen4_hc_final_batch"),
                                workspace=workspace, graph_pool=graph_pool, screen=screen)
 
-    def _rows_target(self, seed, history, *, workspace=None, graph_pool=None):
-        """The verification graph for several drafts, or None where only one is supported."""
-        if self.draft_count==1 or seed.capacity>self.engine.dense_budget:
-            return None
+    def _rows_target(self, seed, history, rows=None, *, workspace=None, graph_pool=None):
+        """The verification graph of several rows, or None where it is not supported."""
+        rows = rows or self.draft_count+1
         from qwen4_mtp_rows import TargetRowsGraph
         try:
-            return TargetRowsGraph(seed, self.engine.head, history, self.engine.shared, self.draft_count+1,
+            return TargetRowsGraph(seed, self.engine.head, history, self.engine.shared, rows,
                                    track_index=self.engine.sparse, workspace=workspace, graph_pool=graph_pool)
         except ValueError as error:
             if not self.refused:
@@ -72,7 +72,8 @@ class SpeculativeDecoder:
         rows_pool = torch.xpu.graph_pool_handle() if self.draft_count>1 else None
         for capacity in sizes:
             seed = self._prefix(capacity, cache, history)
-            rows = self._rows_target(seed, history, workspace=rows_workspace, graph_pool=rows_pool)
+            rows = (self._rows_target(seed, history, workspace=rows_workspace, graph_pool=rows_pool)
+                    if self.draft_count>1 else None)
             if rows is not None:
                 rows.step(history + [0]*rows.rows, force_reject=True)
                 rows.reset(seed, history)
@@ -98,13 +99,26 @@ class SpeculativeDecoder:
         return DraftPrefill(self.predictor, ids, min(capacity, len(ids)),
                             sparse=capacity>self.predictor.layer.self_attn.indexer.token_budget)
 
-    def request(self, run, cache, history, residual, first, *, prefilled=None):
+    def request(self, run, cache, history, residual, first, *, prefilled=None, sampling=None, rng=None,
+                small_sampler=None, rope_delta=0):
+        """The speculative state of one request, or None when MTP cannot serve it."""
         capacity = run.positions.numel()
-        rows = self._rows_for(capacity, cache, history)
+        sampled = sampling is not None and not sampling.greedy
+        rows = None
+        if self.draft_count>1 or sampled or rope_delta:
+            # Sampled requests and requests with images verify on the multi-row graph,
+            # also with one draft.
+            rows = self._rows_for(capacity, cache, history, self.draft_count+1)
+            if rows is not None:
+                rows.set_rope_delta(rope_delta)
         if rows is not None:
             return self._draft_request(rows, capacity, history, residual, first, prefilled,
                                        lambda target, draft, hidden, **kw: ChainRequest(
-                                           target, draft, history, hidden, first, self.draft_count))
+                                           target, draft, history, hidden, first, self.draft_count,
+                                           sampling=sampling if sampled else None, rng=rng,
+                                           small_sampler=small_sampler))
+        if sampled or rope_delta:
+            return None
         target = self.warm_targets.get(capacity)
         if target is None:
             target = self.graphs.get(capacity)
@@ -121,26 +135,83 @@ class SpeculativeDecoder:
                                    lambda target, draft, hidden, **kw: SpeculativeRequest(
                                        target, draft, history, hidden, first, **kw))
 
-    def _rows_for(self, capacity, cache, history):
-        """A verification graph for several drafts at this capacity, reset to the history."""
-        if self.draft_count==1 or capacity>self.engine.dense_budget or len(history)+self.draft_count+1>capacity:
+    def _rows_for(self, capacity, cache, history, count):
+        """A verification graph of ``count`` rows at this capacity, reset to the history."""
+        if len(history)+count>capacity:
             return None
-        rows = self.warm_rows.get(capacity) or self.rows_graphs.get(capacity)
+        key = capacity, count
+        rows = self.warm_rows.get(capacity) if count==self.draft_count+1 else None
+        rows = rows or self.rows_graphs.get(key)
         if rows is None:
-            if capacity in self.rows_refused:
+            if key in self.rows_refused:
                 return None
             if len(self.rows_graphs)>=2:
                 self.rows_graphs.popitem(last=False)
-            rows = self._rows_target(self._prefix(capacity, cache, history), history)
+            rows = self._rows_target(self._prefix(capacity, cache, history), history, count)
             if rows is None:
-                self.rows_refused.add(capacity)
+                self.rows_refused.add(key)
                 return None
-            self.rows_graphs[capacity] = rows
+            self.rows_graphs[key] = rows
         else:
             rows.reset_cache(cache,len(history),wait=False)
-        if capacity in self.rows_graphs:
-            self.rows_graphs.move_to_end(capacity)
+        if key in self.rows_graphs:
+            self.rows_graphs.move_to_end(key)
         return rows
+
+    def suspend(self, request):
+        """Keep what a request needs to speculate again after it decoded with others."""
+        draft = request.draft
+        if draft.sparse or draft.rope_base:
+            return None
+        if getattr(request, "proposal", None) is not None:
+            # The fused round has already added the committed rows to the draft.
+            return MtpResume(draft, None, [])
+        return MtpResume(draft, request.hidden, request.following)
+
+    def resume(self, run, history, saved, first, *, spare, sampling=None, rng=None, small_sampler=None,
+               rope_delta=0):
+        """Speculate again from the state of ordinary decoding, or return None."""
+        if not saved.usable or not saved.ids or saved.ids[-1]!=first:
+            return None
+        capacity, length = run.positions.numel(), len(history)
+        sampled = sampling is not None and not sampling.greedy
+        multi = self.draft_count>1 or sampled or rope_delta
+        if multi:
+            count = self.draft_count+1
+            target = self.warm_rows.get(capacity) if length+count<=capacity else None
+            target = target or self.rows_graphs.get((capacity, count))
+            if target is None or length+count>capacity:
+                return None
+            target.set_rope_delta(rope_delta)
+        else:
+            target = self.warm_targets.get(capacity) or self.graphs.get(capacity)
+            if target is None or length+2>capacity:
+                return None
+        draft = self.warm_drafts.get(saved.capacity) or self.drafts.get(saved.capacity)
+        if draft is None or saved.length+len(saved.ids)>draft.capacity:
+            return None
+        target.reset_cache(decoder_state(run, length, target), length, wait=False)
+        draft.set_position_base(0)
+        draft.keys[:, :, :saved.length].copy_(saved.keys)
+        draft.values[:, :, :saved.length].copy_(saved.values)
+        draft.keys[:, :, saved.length:].zero_()
+        draft.values[:, :, saved.length:].zero_()
+        draft.length = saved.length
+        hidden, ids = torch.cat(saved.rows, dim=1), saved.ids
+        # Add the rows decoded without MTP to the draft cache; the last ones stay pending,
+        # as after an ordinary speculative step.
+        keep = len(ids) - ((len(ids)-1) % 4 + 1)
+        for start in range(0, keep, 4):
+            draft.proposal(hidden[:, start:start+4], ids[start:start+4])
+        pending = hidden[:, keep:]
+        if multi:
+            request = ChainRequest(target, draft, history, pending, first, self.draft_count,
+                                   sampling=sampling if sampled else None, rng=rng, small_sampler=small_sampler)
+            request.uniforms = spare
+        else:
+            request = SpeculativeRequest(target, draft, history, pending, first)
+        request.following = list(ids[keep:])
+        return request
 
     def _draft_request(self, target, capacity, history, residual, first, prefilled, make):
         base = 0
@@ -338,16 +409,21 @@ class SpeculativeRequest:
 class ChainRequest:
     """Verify a chain of drafts per step; the accepted prefix and the target's next token commit."""
     # Mean accepted drafts per step below which a step costs more than the single steps
-    # it replaces: about 0.92 (two drafts) and 1.21 (three) on the B70, with a margin.
-    BREAK_EVEN = {2: 1.0, 3: 1.3}
+    # it replaces: about 0.48 (one draft), 0.92 (two) and 1.21 (three) on the B70, with a margin.
+    BREAK_EVEN = {1: 0.625, 2: 1.0, 3: 1.3}
 
-    def __init__(self, target, draft, history, hidden, first, drafts):
+    def __init__(self, target, draft, history, hidden, first, drafts, *, sampling=None, rng=None,
+                 small_sampler=None):
         self.target, self.draft, self.drafts = target, draft, drafts
         self.history = history.copy()
         self.prefix_tokens = len(history)
         self.hidden, self.following = hidden, [first]
         self.recent = deque(maxlen=8)
         self.verified = self.accepted = 0
+        # A sampled request draws one uniform number per generated token, in order, as
+        # without MTP. Numbers drawn for rejected rows serve the following positions.
+        self.sampling, self.rng, self.small_sampler = sampling, rng, small_sampler
+        self.uniforms = deque()
 
     @property
     def low_acceptance(self):
@@ -357,7 +433,15 @@ class ChainRequest:
 
     def step(self, current, remaining=None):
         proposals = self.draft.chain(self.hidden, self.following, self.drafts)
-        accepted, next_token = self.target.step(self.history+[current]+proposals)
+        uniforms = None
+        if self.sampling is not None:
+            while len(self.uniforms) < self.drafts+1:
+                self.uniforms.append(min(self.rng.random(),1-2**-24))
+            uniforms = list(self.uniforms)
+        accepted, next_token = self.target.step(self.history+[current]+proposals, sampling=self.sampling,
+                                                uniforms=uniforms, small_sampler=self.small_sampler)
+        for _ in range(accepted+1 if self.sampling is not None else 0):
+            self.uniforms.popleft()
         self.history.append(current)
         self.history.extend(proposals[:accepted])
         self.verified += 1
@@ -371,3 +455,52 @@ class ChainRequest:
         if self.verified:
             session.last_hidden = self.target.copy_to_single(session.run,prefix_tokens=self.prefix_tokens)
             session.cached = self.history
+        # Ordinary decoding continues with the numbers this request drew but did not use.
+        session.spare_uniforms = self.uniforms
+
+
+class MtpResume:
+    """A suspended request's draft cache and the rows it decodes without MTP."""
+    LIMIT = 2048
+
+    def __init__(self, draft, hidden, following):
+        self.capacity, self.length = draft.capacity, draft.length
+        self.keys = draft.keys[:, :, :self.length].clone()
+        self.values = draft.values[:, :, :self.length].clone()
+        self.rows = [] if hidden is None else [hidden.clone()]
+        self.ids = list(following)
+        self.usable = True
+
+    def record(self, residual, token):
+        """The multi-stream state of one decoded position and the token that follows it."""
+        if not self.usable:
+            return
+        if len(self.ids) >= self.LIMIT:
+            self.usable = False
+            self.rows.clear()
+            return
+        self.rows.append(residual.clone())
+        self.ids.append(int(token))
+
+
+def decoder_state(run, length, target):
+    """The committed state of an ordinary decoder, in the cache layout verification resets from."""
+    layers = []
+    for i, layer in enumerate(run.cache.layers):
+        attention = run.attention.get(i)
+        if attention is None:
+            layers.append(layer)
+            continue
+        state = SimpleNamespace(keys=attention.keys[:, :, :length], values=attention.values[:, :, :length],
+                                compressed_states={}, compression_tails={})
+        if target.cache.track_index:
+            raw, pooled = target.cache.raw[i], target.cache.pooled[i]
+            tail, pools = getattr(attention, "tail", None), getattr(attention, "pools", None)
+            group = target.group_size
+            state.compression_tails["indexer"] = (tail if tail is not None and tail.shape[-1] == raw.shape[-1]
+                                                   else raw.new_zeros((1, group, raw.size(-1))))
+            groups = length // group
+            state.compressed_states["indexer"] = (pools[:, :groups] if pools is not None
+                                                  else pooled.new_zeros((1, groups, pooled.size(-1))))
+        layers.append(state)
+    return SimpleNamespace(layers=layers)

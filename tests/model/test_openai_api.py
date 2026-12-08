@@ -193,7 +193,7 @@ def test_chat_image(client, model):
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    r = client.chat.completions.create(model=model, temperature=0, max_tokens=48, messages=[{"role": "user", "content": [
+    r = client.chat.completions.create(model=model, temperature=0, max_tokens=96, messages=[{"role": "user", "content": [
         {"type": "text", "text": "What colours are the two shapes in this picture?"},
         {"type": "image_url", "image_url": {"url": url}}]}])
     answer = r.choices[0].message.content.lower()

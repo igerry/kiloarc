@@ -22,7 +22,7 @@ KiloArc is an inference engine built for one job: running Qwen models on the Int
 | Generation speed | **137–140 token/s** | 55 token/s |
 | Prompt reading speed (512-token prompt) | **2,663 token/s** | 1,073 token/s |
 
-It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, about 15% faster generation with prompts up to 2,048 tokens, same output).
+It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, up to 1.6× faster generation of code, same output).
 
 ## Why it is faster
 
@@ -88,7 +88,7 @@ print(reply.choices[0].message.content)
 - `--max-num-seqs 4`: how many HTTP requests run at once (default 8). Later requests wait in a queue. Each running request needs its own context memory.
 - `--api-key KEY`: require `Authorization: Bearer KEY` on every request.
 - `--reasoning-effort high`: think before answering by default. Requests can also set `reasoning_effort`; the thinking text is returned as `reasoning_content`.
-- `--mtp [N]`: faster greedy text generation, with the same output as without it; `N` (1 to 3, default 3) tokens are guessed per step, which helps most on predictable text such as code. Prompts longer than 2,048 tokens gain little and can be slower.
+- `--mtp [N]`: faster generation with the same output as without it (greedy, or sampled with the same seed); `N` (1 to 3, default 3) tokens are guessed per step, which helps most on predictable text such as code. After long prompts (16K tokens) it can be a few percent slower.
 - `--temperature 0.7 --seed 1`: sampling instead of greedy decoding.
 - `--image photo.jpg`: ask about an image (with `--chat --text '...'`).
 - `kiloarc --help` lists everything.

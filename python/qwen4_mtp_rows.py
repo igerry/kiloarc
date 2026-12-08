@@ -18,6 +18,7 @@ from torch.nn.functional import pad, silu
 from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
 
 import qwen4_kv
+from qwen4_sparse import sparse_decode_values
 from qwen4_static import HostPLE, MappedInputRows, StagedInputs, project_head
 
 SUFFIX = {2: "_pair", 3: "_three", 4: "_four"}
@@ -30,10 +31,13 @@ class RowsCache:
     next step starts from the state after that row. After a reset it is K, the last row.
     """
 
-    def __init__(self, prefix, position, capacity, group_size, rows, *, track_index=True, workspace=None):
+    def __init__(self, prefix, position, capacity, group_size, rows, *, track_index=True, workspace=None,
+                 raw_slots=None):
         self.position, self.capacity, self.group_size, self.rows = position, capacity, group_size, rows
         self.extra = rows - 1
-        self.raw_slots = 2 * group_size
+        # Two groups when every row's raw key is written before pooling (dense); one group,
+        # the single-step tail, when the native index update handles the rows in order.
+        self.raw_slots = raw_slots or 2 * group_size
         self.accepted = torch.full_like(position, self.extra)
         self.conv, self.recurrent = {}, {}
         self.keys, self.values, self.raw, self.pooled = {}, {}, {}, {}
@@ -41,7 +45,8 @@ class RowsCache:
         if workspace is not None:
             # Warm graphs of one request run one at a time; graphs of smaller
             # capacities share the storage of the largest one.
-            if workspace.rows != rows or workspace.track_index != track_index or workspace.capacity < capacity:
+            if (workspace.rows != rows or workspace.track_index != track_index or workspace.capacity < capacity
+                    or workspace.raw_slots != self.raw_slots):
                 raise ValueError("verification workspace differs in rows, index state or capacity")
             for i, keys in workspace.keys.items():
                 width = keys.size(-1)
@@ -209,7 +214,7 @@ class NativeRowsDelta:
 
 
 class TargetRowsGraph:
-    """Verify R = K+1 positions of a retained request (dense capacities)."""
+    """Verify R = K+1 positions of a retained request."""
 
     def __init__(self, prefix, head, history, run, rows, *, track_index=True, workspace=None, graph_pool=None):
         if rows not in SUFFIX:
@@ -219,8 +224,7 @@ class TargetRowsGraph:
         self.capacity = prefix.capacity
         self.lock, self.stream = prefix.lock, prefix.stream
         self.attention_blocks = prefix.attention_blocks
-        if self.capacity > min(block.indexer.token_budget for block in self.attention_blocks):
-            raise ValueError("multi-row verification supports dense capacities only")
+        self.sparse = self.capacity > min(block.indexer.token_budget for block in self.attention_blocks)
         self.delta_blocks = prefix.delta_blocks
         self.ple_blocks = [layer.ple for layer in self.model.layers if layer.ple is not None]
         sizes = {block.indexer.compress_ratio for block in self.attention_blocks}
@@ -228,6 +232,12 @@ class TargetRowsGraph:
             raise ValueError("unsupported Qwen4 cache layout")
         self.group_size = sizes.pop()
         ops = self.ops
+        indexer = self.attention_blocks[0].indexer
+        if self.sparse and not (track_index and getattr(ops, "index_update", None) is not None
+                                and self.group_size == 4
+                                and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim)
+                                == (4, 1, 128)):
+            raise ValueError("sparse multi-row verification needs the native index update")
         if not (hasattr(ops.library, "qwen4_delta_step_rows") and hasattr(ops.library, "qwen4_hc_final_batch")
                 and getattr(run, "cached_ple_layers", None) and getattr(ops, "invariant_qsa", None) is not None):
             raise ValueError("multi-row verification needs the native decode kernels")
@@ -253,12 +263,19 @@ class TargetRowsGraph:
             self.force_reject = self.slots.new_zeros(1, dtype=torch.bool)
             self.host_reject = torch.empty(1, dtype=torch.bool, pin_memory=True)
             self.staged_reject = None
+            self.rope_input, self.rope_delta = data, 0
             self.rope = self.model.rotary_emb(data, self.slots.view(1, 1, -1))
             ple = HostPLE(self.ple_blocks[0].ple_embedding)
             mapped = MappedInputRows(self.model.embed_tokens, ple.table, ops)
             self.inputs = StagedInputs(self.model, ple, rows, data, mapped)
             self.cache = RowsCache(prefix, self.position, self.capacity, self.group_size, rows,
-                                   track_index=track_index, workspace=workspace)
+                                   track_index=track_index, workspace=workspace,
+                                   raw_slots=self.group_size if self.sparse else None)
+            self.saved_tails = {}
+            self.winners = self.slots.new_zeros(rows)
+            self.uniforms = torch.zeros(rows, dtype=torch.float32, device=device)
+            self.host_uniforms = torch.empty(rows, dtype=torch.float32, pin_memory=True)
+            self.samplers = {}
             residual = []
             hook = self.model.hyper_connection_mixer.register_forward_pre_hook(
                 lambda _module, inputs: residual.append(inputs[0]))
@@ -266,10 +283,14 @@ class TargetRowsGraph:
                 self._reset(prefix, history)
                 self._stage(history + [0] * rows, False)
                 self._forward()
+                self._decide()
                 self._reset(prefix, history)
                 self.graph = torch.xpu.XPUGraph()
                 with torch.xpu.graph(self.graph, pool=graph_pool):
-                    self.results, self.hidden, self.logits = self._forward()
+                    self.hidden, self.logits = self._forward()
+                self.decision = torch.xpu.XPUGraph()
+                with torch.xpu.graph(self.decision):
+                    self.results = self._decide()
             finally:
                 hook.remove()
             self.residual = residual[-1]
@@ -303,6 +324,16 @@ class TargetRowsGraph:
             self.length = length
             self.last_accepted = None
             self.failed = False
+
+    def set_rope_delta(self, delta):
+        """Decode positions of a request with images are offset by the image's M-RoPE delta."""
+        if delta == self.rope_delta:
+            return
+        with self.lock, torch.xpu.stream(self.stream):
+            positions = (self.slots + delta).view(1, 1, -1)
+            for dst, src in zip(self.rope, self.model.rotary_emb(self.rope_input, positions), strict=True):
+                dst.copy_(src)
+        self.rope_delta = delta
 
     def _stage(self, history, force_reject):
         self.inputs.stage(history)
@@ -346,6 +377,8 @@ class TargetRowsGraph:
         i = block.layer_idx
         kv = cache.keys[i], cache.values[i]
         decode = self.qsa_decode[i]
+        if self.sparse:
+            return self._sparse_attention(block, decode, positions, hidden_states, cache)
         if cache.track_index:
             indexer = block.indexer
             width = indexer.index_kv_heads * indexer.index_head_dim
@@ -365,6 +398,33 @@ class TargetRowsGraph:
                               dense_av=False, compatible=False)
                 for j in range(self.rows)]
         return decode.decode_o(torch.cat(rows, dim=1))
+
+    def _sparse_attention(self, block, decode, positions, hidden_states, cache):
+        """Each row as in single-step sparse decoding: update the compressed index with the
+        row, then select and attend by the row's own causal length."""
+        i = block.layer_idx
+        kv = cache.keys[i], cache.values[i]
+        tail, pools = cache.raw[i], cache.pooled[i]
+        # The tail keeps one slot per position modulo the group size, so a rejected row can
+        # overwrite a committed position's slot; the step restores those slots afterwards.
+        self.saved_tails[i] = tail.clone()
+        q, gate = self.ops.attention_inputs(block, hidden_states, self.rope, positions, *kv,
+                                           decode.decode_q, decode.decode_qkv)
+        rows = []
+        for j in range(self.rows):
+            position = positions[j:j + 1]
+            query = self.ops.update_sparse_index(block.indexer, hidden_states[:, j:j + 1], self.rope, position,
+                                                 tail, pools)
+            rows.append(sparse_decode_values(self.ops, block, q[:, :, j:j + 1], gate[:, j:j + 1], *kv, query,
+                                             pools, position, self.capacity))
+        return decode.decode_o(torch.cat(rows, dim=1))
+
+    def _restore_tails(self, positions, accepted):
+        written = (positions.remainder(self.group_size)[:, None] == self.group_offsets[None, :])
+        kept = (written & (self.offsets <= accepted)[:, None]).any(0).view(1, -1, 1)
+        for i, saved in self.saved_tails.items():
+            tail = self.cache.raw[i]
+            tail.copy_(torch.where(kept, tail, saved))
 
     def _combine_norm(self, block, residual, value, inject):
         combined, norm = torch.empty_like(residual), torch.empty_like(residual)
@@ -399,7 +459,7 @@ class TargetRowsGraph:
         positions = self.position + self.offsets
         future = self.slots[None, :] > positions[:, None]
         group = group_positions = None
-        if self.cache.track_index:
+        if self.cache.track_index and not self.sparse:
             complete = (self.position + rows) // self.group_size
             group = (complete - 1).clamp_min(0)
             group_positions = group * self.group_size + self.group_offsets
@@ -425,25 +485,62 @@ class TargetRowsGraph:
                                 position_ids=positions.view(1, rows), cache=self.cache, use_cache=True,
                                 attention_mask={"indexed_attention": None, "linear_attention": None})
         hidden = result.last_hidden_state
-        logits = project_head(hidden, self.head)
-        winners = logits.argmax(-1).reshape(rows)
+        logits = project_head(hidden, self.head).reshape(rows, -1)
+        self.winners.copy_(logits.argmax(-1))
+        return hidden, logits
+
+    def _decide(self):
+        """Accept the drafts that equal the target's choices up to the first difference,
+        and commit the state after the last accepted row."""
+        positions = self.position + self.offsets
+        winners = self.winners
         matches = (self.ids[0, 1:] == winners[:-1]) & ~self.force_reject
         accepted = matches.long().cumprod(0).sum().reshape(1)
+        if self.sparse:
+            self._restore_tails(positions, accepted)
         self.cache.accepted.copy_(accepted)
         self.position.add_(1 + accepted)
         token = winners.index_select(0, accepted)
-        return torch.cat((accepted, token)), hidden, logits
+        return torch.cat((accepted, token))
 
-    def step(self, history, *, force_reject=False):
-        """history: committed IDs, then the current token and K drafts. Returns (accepted, next token)."""
+    def _sampler(self, sampling, small_sampler):
+        """A graph that replaces the greedy choices by each row's sample, drawn with the
+        request's settings and the uniform number of that position."""
+        key = (sampling.temperature, sampling.top_k, sampling.top_p, small_sampler is not None)
+        graph = self.samplers.get(key)
+        if graph is None:
+            def sample():
+                self.winners.copy_(torch.stack([
+                    sampling.select(self.logits[j], self.uniforms[j:j + 1], small_sampler=small_sampler).reshape(())
+                    for j in range(self.rows)]))
+            sample()
+            graph = torch.xpu.XPUGraph()
+            with torch.xpu.graph(graph):
+                sample()
+            if len(self.samplers) >= 4:
+                self.samplers.pop(next(iter(self.samplers)))
+            self.samplers[key] = graph
+        return graph
+
+    def step(self, history, *, force_reject=False, sampling=None, uniforms=None, small_sampler=None):
+        """history: committed IDs, then the current token and K drafts; ``uniforms`` gives each
+        row's draw when ``sampling`` samples. Returns (accepted drafts, next token)."""
         with self.lock, torch.xpu.stream(self.stream):
             if self.failed:
                 raise RuntimeError("reset the target graph after a failed replay")
             if len(history) != self.length + self.rows or self.length + self.rows > self.capacity:
                 raise ValueError("graph step needs the retained history followed by every row's input ID")
+            sampled = sampling is not None and not sampling.greedy
+            if sampled and len(uniforms) != self.rows:
+                raise ValueError("a sampled step needs one uniform number per row")
             self._stage(history, force_reject)
             self.failed = True
             self.graph.replay()
+            if sampled:
+                self.host_uniforms.copy_(torch.tensor(uniforms, dtype=torch.float32))
+                self.uniforms.copy_(self.host_uniforms, non_blocking=True)
+                self._sampler(sampling, small_sampler).replay()
+            self.decision.replay()
             accepted, token = self.results.tolist()
             self.length += 1 + accepted
             self.last_accepted = accepted

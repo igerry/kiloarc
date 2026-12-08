@@ -425,6 +425,8 @@ class ShortDecode:
                  else self.model.hyper_connection_mixer(x))
         if self.retain_hidden:
             self.final_hidden = mixed[:, -1]
+            # The multi-stream state before the final mixer is the MTP draft's input.
+            self.final_residual = x[:, -1:]
         if self.screen_head is not None and not return_logits:
             return self.screen_head(mixed[:, -1])
         logits = project_head(mixed[:, -1], self.output_head)
