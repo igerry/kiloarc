@@ -17,10 +17,14 @@
 python3 -m venv kiloarc-env && . kiloarc-env/bin/activate
 pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
 pip install kiloarc
+pip uninstall -y triton
+pip install --force-reinstall --no-deps triton-xpu==3.9.0 --index-url https://download.pytorch.org/whl/xpu
 kiloarc-check Qwen/Qwen4-35B-A3B-FP8
 ```
 
 一定要**先**从 XPU 索引装 PyTorch，否则 `pip install kiloarc` 会从 PyPI 装上 CUDA 版的 PyTorch，用不了 B70。
+
+`pip install kiloarc` 后面两行用来修复 Triton。KiloArc 用 `xgrammar` 约束 JSON 输出，而 `xgrammar` 要求装 `triton` 这个包，pip 于是装上 CUDA 版，它的文件会覆盖 Intel 显卡版 PyTorch 用的 `triton-xpu`。KiloArc 本身不用 Triton，但同一环境里的其他代码会出错，比如 `torch.compile`。修复后 `pip check` 会提示 xgrammar 需要的 triton 没有安装，这是正常的。以后凡是又装上 `triton` 的操作（比如升级 kiloarc），都要再运行这两行。
 
 `kiloarc-check` 跑一个固定的 65 token 请求，把输出和同一份权重的参考输出比对。结果是 `PASS` 加生成速度；或 `FAIL` 加第一个不同的 token 位置；或者在没有这份权重的参考输出时给出 `NOTE`。
 
@@ -51,6 +55,8 @@ id                                  # 当前用户要在 renderD* 所属的组�
 ```
 
 版本号里没有 `+xpu`，说明装的是 CUDA 版或 CPU 版：运行 `pip install --force-reinstall torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu`。没有 `renderD*` 设备，说明 `xe` 驱动没有接管这张卡。
+
+**`import triton` 报 `cannot import name 'intel'`。** CUDA 版的 Triton 替换了 Intel 显卡版。运行[安装](#安装)里关于 Triton 的两行。
 
 **`... is neither a local directory nor a Hugging Face model`。** 名称拼错了，或者路径不存在。名称的格式是 `owner/model`。
 

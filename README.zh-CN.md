@@ -48,6 +48,9 @@ KiloArc 是专为 Intel Arc Pro B70 运行 Qwen 大模型而设计的专用推�
 python3 -m venv kiloarc-env && . kiloarc-env/bin/activate
 pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
 pip install kiloarc
+# xgrammar 会带进 CUDA 版的 Triton，覆盖 PyTorch 自己的那份：换回来。
+pip uninstall -y triton
+pip install --force-reinstall --no-deps triton-xpu==3.9.0 --index-url https://download.pytorch.org/whl/xpu
 
 # 2. 检查是否一切正常。第一次运行会下载权重（60 GB）。
 kiloarc-check Qwen/Qwen4-35B-A3B-FP8
@@ -130,6 +133,8 @@ git clone https://github.com/igerry/kiloarc.git && cd kiloarc
 python3 -m venv .venv
 .venv/bin/pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
 .venv/bin/pip install -r requirements.txt
+.venv/bin/pip uninstall -y triton
+.venv/bin/pip install --force-reinstall --no-deps triton-xpu==3.9.0 --index-url https://download.pytorch.org/whl/xpu
 . /opt/intel/oneapi/setvars.sh
 make                                    # 约一分半钟
 scripts/smoke.sh Qwen/Qwen4-35B-A3B-FP8

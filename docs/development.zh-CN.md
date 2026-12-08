@@ -11,6 +11,8 @@ git clone https://github.com/igerry/kiloarc.git && cd kiloarc
 python3 -m venv .venv
 .venv/bin/pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
 .venv/bin/pip install -r requirements.txt
+.venv/bin/pip uninstall -y triton
+.venv/bin/pip install --force-reinstall --no-deps triton-xpu==3.9.0 --index-url https://download.pytorch.org/whl/xpu
 . /opt/intel/oneapi/setvars.sh
 make                                    # 生成 build/b70/libkiloarc.so，约一分半钟
 scripts/smoke.sh Qwen/Qwen4-35B-A3B-FP8

@@ -17,10 +17,14 @@ No oneAPI and no compiler are needed: the GPU kernels come compiled for the B70 
 python3 -m venv kiloarc-env && . kiloarc-env/bin/activate
 pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
 pip install kiloarc
+pip uninstall -y triton
+pip install --force-reinstall --no-deps triton-xpu==3.9.0 --index-url https://download.pytorch.org/whl/xpu
 kiloarc-check Qwen/Qwen4-35B-A3B-FP8
 ```
 
 Install PyTorch from the XPU index **first**. Otherwise `pip install kiloarc` fetches the CUDA build of PyTorch from PyPI, which cannot use the B70.
+
+The two lines after `pip install kiloarc` repair Triton. KiloArc uses `xgrammar` for JSON output, and `xgrammar` requires the package `triton`, so pip installs its CUDA build, whose files overwrite `triton-xpu`, the build that PyTorch for Intel GPUs uses. KiloArc itself does not use Triton, but other code in the same environment would fail, for example `torch.compile`. After the repair, `pip check` reports that xgrammar requires triton, which is not installed; that is expected. Repeat the two lines after anything that installs `triton` again, such as upgrading kiloarc.
 
 `kiloarc-check` runs a fixed 65-token request and compares the output with the reference output of the same weights. It prints `PASS` and the generation speed, `FAIL` with the first differing token, or `NOTE` when it has no reference for the weights you gave it.
 
@@ -51,6 +55,8 @@ id                                  # your user must be in the group that owns r
 ```
 
 A version without `+xpu` means the CUDA or CPU build is installed: run `pip install --force-reinstall torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu`. A missing `renderD*` device means the `xe` driver is not loaded for the card.
+
+**`import triton` fails with `cannot import name 'intel'`.** The CUDA build of Triton replaced the one for Intel GPUs. Run the two Triton lines of [Install](#install).
 
 **`... is neither a local directory nor a Hugging Face model`.** The name is misspelt, or the path does not exist. Names have the form `owner/model`.
 
