@@ -283,3 +283,59 @@ extern "C" int qwen4_weighted_sparse_fast(sycl::queue *q, const bf16 *dots, cons
     }
 }
 
+
+// One-row decode QSA whose arithmetic depends only on the causal length.
+// Every score is the same 16-lane dot whatever the slot count, and the
+// softmax and value sums run over the reachable keys only, so a request's
+// output does not change with its generation limit.
+extern "C" int qwen4_invariant_qsa(sycl::queue *q, const bf16 *query, const bf16 *keys,
+        const bf16 *values, const uint16_t *gate, const bf16 *lut, const int64_t *last,
+        bf16 *scores, bf16 *out, bf16 *probabilities, size_t slots, size_t capacity,
+        float scale, char *error, size_t bytes) {
+    constexpr unsigned dim=256, kv_heads=2, heads_per_kv=8, subgroup=16, keys_per_group=16;
+    try {
+        if (!slots || slots>2051 || slots>capacity)
+            throw std::invalid_argument("invariant QSA needs 1–2051 reachable slots");
+        if (!q->has_property<sycl::property::queue::in_order>())
+            throw std::runtime_error("invariant QSA needs an ordered queue");
+        const unsigned blocks=(slots+keys_per_group-1)/keys_per_group;
+        // A subgroup reads one key row once and scores it for the eight
+        // query heads sharing its KV head.
+        q->parallel_for(sycl::nd_range<1>(kv_heads*blocks*subgroup*keys_per_group,subgroup*keys_per_group),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(subgroup)]] {
+                const unsigned job=it.get_group_linear_id(), local=it.get_local_linear_id();
+                const unsigned kv=job/blocks, key=(job%blocks)*keys_per_group+local/subgroup;
+                const unsigned lane=local%subgroup;
+                const unsigned length=sycl::min(size_t(last[0]+1), slots);
+                float sums[heads_per_kv];
+                #pragma unroll
+                for (unsigned h=0;h<heads_per_kv;++h) sums[h]=0.f;
+                if (key<length) {
+                    const bf16 *b=keys+(kv*capacity+key)*dim+lane*16;
+                    auto bv=*reinterpret_cast<const sycl::vec<bf16,16> *>(b);
+                    #pragma unroll
+                    for (unsigned h=0;h<heads_per_kv;++h) {
+                        const bf16 *a=query+(kv*heads_per_kv+h)*dim+lane*16;
+                        auto av=*reinterpret_cast<const sycl::vec<bf16,16> *>(a);
+                        float sum=0.f;
+                        #pragma unroll
+                        for (unsigned i=0;i<16;++i) sum=sycl::fma(float(av[i]),float(bv[i]),sum);
+                        sums[h]=sum;
+                    }
+                }
+                #pragma unroll
+                for (unsigned h=0;h<heads_per_kv;++h) {
+                    const float sum=sycl::reduce_over_group(it.get_sub_group(),sums[h],sycl::plus<float>());
+                    if (lane==0 && key<length)
+                        scores[(kv*heads_per_kv+h)*slots+key]=bf16(float(bf16(sum))*scale);
+                }
+            });
+        const bool block_loads=q->get_device().get_info<sycl::ext::intel::esimd::info::device::has_2d_block_io_support>();
+        if (block_loads) weighted<1,true,false,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+        else weighted<1,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(error,bytes,"%s",ex.what());
+        return 1;
+    }
+}

@@ -3,7 +3,9 @@ import argparse
 import ctypes
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -15,7 +17,31 @@ from qwen4_xpu import PackedRoutedExperts, packed_launcher
 
 # Repository root, found through symlinks so copies of this module elsewhere still point here.
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_KERNEL = ROOT / "build" / "b70" / "libkiloarc.so"
+# An installed wheel carries the B70 library beside the modules; a source tree builds it with make.
+PACKAGED_KERNEL = Path(__file__).resolve().with_name("libkiloarc.so")
+DEFAULT_KERNEL = PACKAGED_KERNEL if PACKAGED_KERNEL.is_file() else ROOT / "build" / "b70" / "libkiloarc.so"
+HF_MODEL = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
+
+
+def user_cache():
+    """Directory for the installed package's converted weights."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kiloarc"
+
+
+def resolve_checkpoint(parser, checkpoint):
+    """A local directory as given, or a Hugging Face model name downloaded on first use."""
+    if checkpoint.exists() or not HF_MODEL.fullmatch(str(checkpoint)):
+        return checkpoint
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
+    print(f"KiloArc: {checkpoint} is not a local directory; downloading it from Hugging Face "
+          "(the first time takes a while)", file=sys.stderr, flush=True)
+    try:
+        return Path(snapshot_download(str(checkpoint)))
+    except RepositoryNotFoundError:
+        parser.error(f"{checkpoint} is neither a local directory nor a Hugging Face model")
+    except (HfHubHTTPError, OSError) as error:
+        parser.error(f"could not download {checkpoint}: {error}")
 
 
 def compare_output_heads(hidden, source, kernel, directory, current_head):
@@ -74,11 +100,25 @@ def decode(model, head, device, count, prompt_ids):
                 decode_seconds=elapsed, decode_tokens_s=(count - 1) / elapsed, mtp=False)
 
 
+def expert_label(model):
+    """Routed expert format for the output record."""
+    reader = getattr(model.layers[0].mlp.experts, "reader", None)
+    layout = reader.layout if reader is not None else "int4"
+    return {"int4": "W4A16", "gptq": "GPTQ INT4", "mxfp4": "MXFP4", "nvfp4": "NVFP4",
+            "fp8": "W4A16 (from FP8)", "bf16": "W4A16 (from BF16)", "fused": "W4A16 (from BF16)"}[layout]
+
+
+def ple_label(model):
+    table = next(layer.ple.ple_embedding.ngram_embedding for layer in model.layers if layer.ple is not None)
+    return "host " + {0: "FP8", 1: "BF16", 2: "MXFP8"}.get(getattr(table, "format", 0), "FP8")
+
 def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
     parser = argparse.ArgumentParser(prog="kiloarc", description="KiloArc: Qwen4-35B-A3B inference on an Intel Arc Pro B70")
-    parser.add_argument("checkpoint", type=Path, help="Qwen4-35B-A3B-W4A16-FP8PLE checkpoint directory")
+    parser.add_argument("checkpoint", type=Path,
+                        help="Qwen4-35B-A3B checkpoint directory (BF16, FP8, NVFP4, MXFP4, GPTQ INT4 or W4A16), "
+                             "or its Hugging Face name, downloaded on first use")
     parser.add_argument("kernel", type=Path, nargs="?",
-                        help=f"kernel library built by make (default: {DEFAULT_KERNEL.relative_to(ROOT)})")
+                        help="kernel library (default: the one installed with the package, or build/b70/libkiloarc.so)")
     parser.add_argument("--device", choices=("cpu", "xpu"), default="xpu")
     parser.add_argument("--compare", type=Path, help="previous output JSON from the same W4 checkpoint")
     parser.add_argument("--tokens", "--max-new-tokens", type=int)
@@ -95,7 +135,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
     inputs.add_argument("--serve", nargs="?", const="127.0.0.1:8080", metavar="HOST:PORT",
                         help="serve concurrent text requests over HTTP")
     parser.add_argument("--batch-decode", action=argparse.BooleanOptionalAction,
-                        help="batch ready greedy decode steps by default in HTTP service")
+                        help="decode concurrent HTTP requests together (default: on; never changes their output)")
     parser.add_argument("--warmup", action=argparse.BooleanOptionalAction,
                         help="warm the HTTP inference paths before announcing the listening address")
     parser.add_argument("--served-model-name", default="Qwen4-35B-A3B",
@@ -214,7 +254,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                         help="override fidelity routing precision (FP32 by default with a current library)")
     parser.add_argument("--preset", choices=("fidelity", "speed"),
                         help="measured B70 configuration (default: speed for ordinary XPU requests)")
-    public = {"checkpoint", "kernel", "help", "preset", "dense_w8_dir", "context", "kv_cache_dtype", "max_num_seqs",
+    public = {"checkpoint", "kernel", "help", "dense_w8_dir", "context", "kv_cache_dtype", "max_num_seqs",
               "text", "chat", "image",
               "interactive", "serve", "tokens", "stream", "temperature", "top_k", "top_p", "seed", "stop",
               "ignore_eos", "json", "mtp", "warmup", "batch_decode", "native_qsa", "native_prompt_qsa",
@@ -226,6 +266,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
             action.help = argparse.SUPPRESS
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    args.checkpoint = resolve_checkpoint(parser, args.checkpoint)
     if args.kernel is None and args.device == "xpu":
         if not DEFAULT_KERNEL.is_file():
             parser.error(f"no kernel library at {DEFAULT_KERNEL}; run make, or pass the library path")
@@ -273,7 +314,8 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
         if kernel_options:
             parser.error(f"--preset selects its own kernel options; remove {kernel_options[0]}")
         if args.dense_w8_dir is None:
-            args.dense_w8_dir = args.kernel.parent / "dense-w8a16-g128"
+            args.dense_w8_dir = ((user_cache() if args.kernel.resolve() == PACKAGED_KERNEL else args.kernel.parent)
+                                 / "dense-w8a16-g128")
         args.schedule = "graph"
         common = ("fused_delta", "fused_pointwise", "prompt_graph", "fused_hc_up", "xmx_experts",
                   "short_attention", "fused_route", "hc_up_head_g32", "expert_bf16_intermediate",
@@ -407,10 +449,10 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
     torch.set_num_threads(4)
     device = torch.device(args.device)
     if text_mode and (device.type != "xpu" or not args.preset):
-        parser.error("the text runtime requires an XPU kernel library and a speed or fidelity preset")
+        parser.error("the text runtime requires the XPU kernel library and the default B70 configuration")
     if args.kv_cache_dtype not in ("auto", "bfloat16"):
         if device.type != "xpu" or not args.preset:
-            parser.error(f"--kv-cache-dtype {args.kv_cache_dtype} requires the XPU kernel library and a speed or fidelity preset")
+            parser.error(f"--kv-cache-dtype {args.kv_cache_dtype} requires the XPU kernel library and the default B70 configuration")
         try:
             qwen4_kv.configure(ctypes.CDLL(str(args.kernel.resolve())), args.kv_cache_dtype)
         except ValueError as error:
@@ -597,7 +639,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                                    args.prompt_graph, screen_head, probe, trace, args.profile_stages, args.sample_logits,
                                    args.repetitions, warm_ids, args.long_qsa, args.long_prompt_graph,
                                    deterministic_prefill=deterministic_prefill,long_prompt_min=long_prompt_min)
-        record = dict(dense_format="W8A16 group128" if args.dense_w8 else "BF16", xmx_experts=args.xmx_experts, expert_format="W4A8" if args.w4a8_experts else "W4A16", device=name, checkpoint=args.checkpoint.name, ple="host FP8", fused_delta=args.fused_delta,
+        record = dict(dense_format="W8A16 group128" if args.dense_w8 else "BF16", xmx_experts=args.xmx_experts, expert_format="W4A8" if args.w4a8_experts else expert_label(model), device=name, checkpoint=args.checkpoint.name, ple=ple_label(model), fused_delta=args.fused_delta,
                       schedule=args.schedule, tiled=args.tiled, fused_pointwise=args.fused_pointwise,
                       prompt_graph=args.prompt_graph, screen_head=args.screen_head, block_delta=args.block_delta, **result)
         record["prefill_tokens_s"] = result["timing"]["prefill_tokens_s"]["median"]

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kiloarc"
+dynamic = ["version"]
+description = "Inference engine for Qwen models on the Intel Arc Pro B70 (currently Qwen4-35B-A3B)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# PyTorch for Intel GPUs comes from the PyTorch XPU index (see README).
+dependencies = [
+    "torch==2.15.0",
+    "transformers==5.26.0",
+    "numpy==2.5.5",
+    "safetensors==0.8.0",
+    "pillow",
+    "xgrammar==0.2.9",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "openai>=1.60", "pydantic>=2"]
+
+[project.scripts]
+kiloarc = "kiloarc.cli:main"
+kiloarc-check = "kiloarc.cli:check"
+
+[project.urls]
+Homepage = "https://github.com/igerry/kiloarc"
+
+[tool.setuptools]
+packages = ["kiloarc"]
+package-dir = { kiloarc = "python" }
+
+[tool.setuptools.dynamic]
+version = { attr = "kiloarc.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: needs the kernel library and, for most tests, an Intel Arc Pro B70",
+    "model: needs the GPU and the weights named by KILOARC_MODEL",
+]

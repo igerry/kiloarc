@@ -1,4 +1,4 @@
-"""Parallel, request-local expansion of the model's mapped FP8 PLE rows."""
+"""Parallel, request-local expansion of the model's mapped PLE n-gram rows."""
 import ctypes as c
 from concurrent.futures import ThreadPoolExecutor
 import resource
@@ -17,31 +17,49 @@ class PromptRows(Rows):
         self.width = self.tables[0].size(1)
         if self.scale.numel() != 1 or self.dtype != torch.bfloat16:
             raise ValueError('expected a scalar PLE scale and BF16 output')
-        for i,t in self.tables.items():
-            if (not t.is_contiguous() or t.dtype != torch.float8_e4m3fn or t.size(1) != self.width
-                    or not 0 < t.size(0) <= self.height or (i < self.parts-1 and t.size(0) != self.height)):
-                raise ValueError('unsupported FP8 shard layout')
-        self.addresses = (c.c_void_p*self.parts)(*(t.data_ptr() for t in self.tables.values()))
+        self.addresses, self.block_addresses = ple_addresses(self, self.tables)
         self.limit = sum(t.size(0) for t in self.tables.values())
-        self.lut = (torch.arange(256,dtype=torch.uint8).view(torch.float8_e4m3fn).float()*self.scale).bfloat16()
+        self.lut_values = self.lut()
         self.gather = library.qwen4_ple_rows
-        self.gather.argtypes = [c.c_void_p]*4+[c.c_size_t]*4
+        self.gather.argtypes = [c.c_void_p]*4+[c.c_size_t]*4+[c.c_void_p,c.c_int]
         self.gather.restype = None
 
     def forward(self, ids):
-        if ids.numel() < 64:
+        from qwen4_dense_w8 import dispatch_rows
+        if dispatch_rows(ids.numel()) < 64:
             return super().forward(ids)
         indices = ids.to(device='cpu',dtype=torch.long).contiguous().view(-1)
         if int(indices.min()) < 0 or int(indices.max()) >= self.limit:
             raise ValueError('PLE row outside mapped table')
         out = torch.empty((*ids.shape,self.width),dtype=self.dtype)
-        args = (self.addresses,self.lut.data_ptr(),indices.data_ptr(),out.data_ptr())
+        args = (self.addresses,self.lut_values.data_ptr(),indices.data_ptr(),out.data_ptr())
         size = (len(indices)+3)//4
-        work = [self.pool.submit(self.gather,*args,start,min(start+size,len(indices)),self.height,self.width)
+        work = [self.pool.submit(self.gather,*args,start,min(start+size,len(indices)),self.height,self.width,
+                                 self.block_addresses,self.format)
                 for start in range(0,len(indices),size)]
         for task in work:
             task.result()
         return out.to(ids.device)
+
+
+def ple_addresses(table, shards):
+    """Checked shard and MXFP8 scale addresses of a sharded n-gram table, for the host gathers."""
+    from qwen4_checkpoint import PLE_BF16
+    expected = torch.bfloat16 if table.format == PLE_BF16 else torch.float8_e4m3fn
+    shards = list(shards.values()) if isinstance(shards, dict) else list(shards)
+    width = shards[0].size(1)
+    for i, t in enumerate(shards):
+        if (not t.is_contiguous() or t.dtype != expected or t.size(1) != width
+                or not 0 < t.size(0) <= table.height or (i < table.parts-1 and t.size(0) != table.height)):
+            raise ValueError('unsupported PLE shard layout')
+    addresses = (c.c_void_p*len(shards))(*(t.data_ptr() for t in shards))
+    if not table.mxfp8:
+        return addresses, None
+    scales = [table.block_scale(i) for i in range(len(shards))]
+    if any(s.dtype != torch.uint8 or s.shape != (t.size(0), width//32) or not s.is_contiguous()
+           for s, t in zip(scales, shards)):
+        raise ValueError('unsupported MXFP8 PLE scale layout')
+    return addresses, (c.c_void_p*len(scales))(*(s.data_ptr() for s in scales))
 
 
 def configure(model, library, parallel, profile, stack):
@@ -71,7 +89,7 @@ def configure(model, library, parallel, profile, stack):
 
 
 def prefault_ple(shards, *, populate, check_residency=True, resident_only=False):
-    """Measure file-cache residency and optionally install read PTEs for mapped FP8 rows."""
+    """Measure file-cache residency and optionally install read PTEs for mapped PLE rows."""
     import os
 
     import numpy as np
@@ -83,8 +101,8 @@ def prefault_ple(shards, *, populate, check_residency=True, resident_only=False)
     madv_populate_read = 22  # Linux requires 5.14 or newer.
     ranges = []
     for tensor in shards:
-        if tensor.device.type != "cpu" or tensor.dtype != torch.float8_e4m3fn or not tensor.is_contiguous():
-            raise ValueError("expected contiguous CPU-mapped FP8 PLE shards")
+        if tensor.device.type != "cpu" or not tensor.is_contiguous():
+            raise ValueError("expected contiguous CPU-mapped PLE shards")
         start = tensor.data_ptr() // page * page
         end = tensor.data_ptr() + tensor.nbytes
         ranges.append((start, (end-start+page-1)//page))

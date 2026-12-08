@@ -17,11 +17,13 @@ from qwen4_static import HostPLE, MappedInputRows, StagedInputs, project_head
 class PairCache:
     """Stable K/V storage and both outcomes of a speculative step."""
 
-    def __init__(self, prefix, position, capacity, group_size, *, track_index=True, workspace=None):
+    def __init__(self, prefix, position, capacity, group_size, *, track_index=True, workspace=None, raw_slots=None):
         self.position = position
         self.capacity = capacity
         self.group_size = group_size
-        self.raw_slots = 2*group_size
+        # Two groups when both rows' raw keys are written before pooling; one group when
+        # the native index update handles the rows one after the other.
+        self.raw_slots = raw_slots or 2*group_size
         self.accepted = torch.ones_like(position, dtype=torch.bool)
         self.conv = {}
         self.recurrent = {}
@@ -113,8 +115,11 @@ class TargetPairGraph:
 
     def __init__(self, prefix, head, history, *, hc_mix=None, delta_pair=None, moe_pair=None, qsa_decode=None,
                  track_index=True, fuse_residuals=False, share_qsa_projections=False, packed_final=None,
-                 workspace=None, graph_pool=None, screen=None):
+                 workspace=None, graph_pool=None, screen=None, native_ple=False):
         self.screen = screen
+        # Use the single-step PLE kernels row by row (ShortDecode.ple_cached), so that
+        # each row rounds exactly as an ordinary decode step does.
+        self.native_ple = native_ple
         self.hc_mix, self.delta_pair, self.moe_pair = hc_mix, delta_pair, moe_pair
         self.qsa_decode = qsa_decode
         self.share_qsa_projections = share_qsa_projections
@@ -158,7 +163,15 @@ class TargetPairGraph:
             ple = HostPLE(self.ple_blocks[0].ple_embedding)
             mapped = MappedInputRows(self.model.embed_tokens, ple.table, self.ops)
             self.inputs = StagedInputs(self.model, ple, 2, data, mapped)
+            indexer = self.attention_blocks[0].indexer
+            # The index query and pooled keys of each row come from the kernel of ordinary
+            # sparse decoding (ops.update_sparse_index), so both rows select the same keys.
+            self.native_index = (self.sparse and track_index and getattr(self.ops, "index_update", None) is not None
+                                 and self.group_size == 4
+                                 and (indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim)
+                                 == (4, 1, 128))
             self.cache = PairCache(prefix,self.position,self.capacity,self.group_size,track_index=track_index,
+                                   raw_slots=self.group_size if self.native_index else None,
                                    workspace=workspace)
             self._reset(prefix, history)
             self._stage(history + [0, 0], False)
@@ -212,6 +225,39 @@ class TargetPairGraph:
         cache.update_conv_state(input_ids, block.layer_idx, state_idx=2)
         return self.inputs.ple_value
 
+    def _ple_rows(self, block, hidden_states, input_ids, cache, conv_mask=None, **kwargs):
+        """The PLE term of both rows with the kernels and row order of ShortDecode.ple_cached.
+
+        Returns gated + conv(normed) for each row; the caller adds it to the layer input, which
+        rounds like the fused add of the single step. The convolution reads a copy of the
+        retained window, so the cache keeps both outcomes as for the reference path.
+        """
+        ops = self.ops
+        cache.update_conv_state(input_ids, block.layer_idx, state_idx=2)
+
+        def norm(module, v):
+            out = torch.empty_like(v)
+            ops.hc_norm(v, module.weight, out, eps=module.eps, tokens=1)
+            return out
+        history = cache.get_conv_state(block.layer_idx, state_idx=1).contiguous()
+        terms, normed_rows = [], []
+        # -0 is the exact additive identity, so the kernel's fused add returns the term itself.
+        minus_zero = torch.full_like(hidden_states[:, :1], -0.0)
+        for j in range(2):
+            x = hidden_states[:, j:j+1].contiguous()
+            value = self.inputs.ple_value[:, j:j+1]
+            key = norm(block.norm_key, block.key_proj(value))
+            query = norm(block.norm_query, x)
+            gated = torch.empty_like(x)
+            ops.ple_gate(key, query, block.value_proj(value), ops.sigmoid_lut, gated)
+            normed = norm(block.norm_conv, gated)
+            term = torch.empty_like(x)
+            ops.ple_conv_add(normed, history, block.conv1d.weight, ops.silu_lut, gated, minus_zero, term)
+            terms.append(term)
+            normed_rows.append(normed)
+        cache.update_conv_state(torch.cat(normed_rows, dim=1).transpose(1, 2), block.layer_idx, state_idx=1)
+        return torch.cat(terms, dim=1)
+
     def _delta(self, block, hidden_states, cache, **kwargs):
         if self.delta_pair is not None:
             return self.delta_pair(block, hidden_states, cache)
@@ -225,7 +271,11 @@ class TargetPairGraph:
         kv = cache.keys[i], cache.values[i]
         if self.qsa_decode is None:
             q, gate = self.ops.attention_inputs(block, hidden_states, self.rope, positions, *kv)
-        if cache.track_index:
+        if cache.track_index and self.native_index:
+            index_query = torch.cat([self.ops.update_sparse_index(block.indexer, hidden_states[:, j:j+1], self.rope,
+                                                                  positions[j:j+1], cache.raw[i], cache.pooled[i])
+                                     for j in range(2)], dim=1)
+        elif cache.track_index:
             # The dense budget admits every causal key. Only the indexer's retained
             # keys are needed here, using the same group mean, norm and start RoPE.
             indexer = block.indexer
@@ -333,7 +383,10 @@ class TargetPairGraph:
             group = torch.where(complete > self.position // self.group_size, group, self.capacity // self.group_size)
         with ExitStack() as stack:
             for ple in self.ple_blocks:
-                stack.enter_context(patch.object(ple.ple_embedding, "forward", partial(self._ple, ple)))
+                if self.native_ple:
+                    stack.enter_context(patch.object(ple, "forward", partial(self._ple_rows, ple)))
+                else:
+                    stack.enter_context(patch.object(ple.ple_embedding, "forward", partial(self._ple, ple)))
             if self.residual_norm is not None:
                 # This state is local to graph construction. At replay the
                 # kernels read the previous layer's captured norm buffer.
@@ -460,7 +513,8 @@ def make_speed_pair(prefix, head, history, run, kernel, *, track_index=False,
                                qsa_decode=run.attention,track_index=track_index,fuse_residuals=fuse_residuals,
                                share_qsa_projections=share_qsa_projections, packed_final=run.ops.hc_up_weights.get(
                                    run.model.hyper_connection_mixer) if fuse_final else None,
-                               workspace=workspace,graph_pool=graph_pool,screen=screen)
+                               workspace=workspace,graph_pool=graph_pool,screen=screen,
+                               native_ple=bool(getattr(run, "cached_ple_layers", None)))
     if retain_residual:
         graph.residual = graph.independent_residual = residual[-1]
     return graph

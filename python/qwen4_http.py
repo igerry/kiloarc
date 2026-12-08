@@ -200,16 +200,30 @@ class CompletionHandler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         if header == f"Bearer {key}":
             return True
+        self.discard_body()
         self.reply(HTTPStatus.UNAUTHORIZED, ApiError(
             "Incorrect API key provided", HTTPStatus.UNAUTHORIZED, code="invalid_api_key").body())
         return False
+
+    def discard_body(self):
+        """Consume an unread request body, so the next request on a kept-alive connection parses cleanly."""
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = -1
+        if 0 <= size <= 64*1024*1024:
+            self.rfile.read(size)
+        else:
+            self.close_connection = True
 
     def payload(self):
         try:
             size = int(self.headers.get("Content-Length", ""))
         except ValueError:
+            self.close_connection = True
             raise ApiError("a valid Content-Length is required") from None
         if not 0 < size <= 64*1024*1024:
+            self.close_connection = True
             raise ApiError("request body must be between 1 byte and 64 MB", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         try:
             result = json.loads(self.rfile.read(size))
@@ -281,6 +295,7 @@ class CompletionHandler(BaseHTTPRequestHandler):
         routes = {"/v1/chat/completions": self.chat, "/v1/completions": self.completions,
                   "/v1/responses": self.create_response}
         if path not in routes:
+            self.discard_body()
             self.not_found()
             return
         if not self.authorized():

@@ -1,5 +1,7 @@
 """Weight-only W8A16 projections. Quantize once and retain the INT8 payload on XPU."""
 import ctypes as c
+from contextlib import contextmanager
+import hashlib
 import os
 import tempfile
 
@@ -8,6 +10,30 @@ from safetensors.torch import save_file
 
 import torch
 from torch import nn
+
+
+_request_rows = None
+
+
+@contextmanager
+def per_request_dispatch(rows):
+    """Choose row-count dependent kernels as for one request of ``rows`` tokens.
+
+    Batched prefill runs several prompts as one sequence. Every kernel that
+    depends on the row count is chosen for the longest request instead of the
+    combined rows, so each row is computed exactly as when its request runs alone.
+    """
+    global _request_rows
+    previous, _request_rows = _request_rows, rows
+    try:
+        yield
+    finally:
+        _request_rows = previous
+
+
+def dispatch_rows(rows):
+    """Rows that select a kernel: the request's own length inside batched prefill."""
+    return rows if _request_rows is None else _request_rows
 
 
 def quantize_groups(values, search=False):
@@ -120,7 +146,7 @@ class W8Linear(nn.Module):
             queue = torch.xpu.current_stream(x.device).sycl_queue
             launch = self.launch
             tokens = vec.numel() // self.in_features
-            if tokens >= 64 and self.in_features % 256 == 0 and hasattr(launch, "packed_prompt"):
+            if dispatch_rows(tokens) >= 64 and self.in_features % 256 == 0 and hasattr(launch, "packed_prompt"):
                 # A separate layout pass pays off for wide outputs. The narrow HC
                 # down projection benefits from parallel group reduction on long prompts.
                 wide = self.out_features >= 512
@@ -161,7 +187,7 @@ def install_prompt_router(model, library, min_tokens=64):
         original = gate.forward
         def forward(x):
             n = x.numel() // x.size(-1)
-            if n < min_tokens or x.dtype != torch.bfloat16 or x.device.type != 'xpu':
+            if dispatch_rows(n) < min_tokens or x.dtype != torch.bfloat16 or x.device.type != 'xpu':
                 return original(x)
             x = x.reshape(n,-1)
             logits = gate.logits(x) if isinstance(gate,W8Router) else nn.functional.linear(x,gate.weight)
@@ -197,6 +223,16 @@ class DenseLoader:
         if directory is not None:
             directory.mkdir(parents=True,exist_ok=True)
 
+    @staticmethod
+    def _matches(path, meta):
+        with safe_open(path, framework="pt") as file:
+            return file.metadata() == meta
+
+    def _source_key(self):
+        root = self.src.root.resolve()
+        digest = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+        return f"{root.name}-{digest}"
+
     def __call__(self, name):
         group32 = None
         if name.endswith(".input_mix_weight_down.weight"):
@@ -221,10 +257,14 @@ class DenseLoader:
                 "source_size":str(stat.st_size), "source_mtime_ns":str(stat.st_mtime_ns)}
         if self.search:
             meta["quantizer"] = "min-weight-sse-v1"
+        if path is not None and path.exists() and not self._matches(path, meta):
+            # Another checkpoint owns this entry: keep a separate set for this one.
+            path = self.directory / self._source_key() / path.name
+            path.parent.mkdir(exist_ok=True)
+            if path.exists() and not self._matches(path, meta):
+                path.unlink()
         if path is not None and path.exists():
             with safe_open(path, framework="pt") as file:
-                if file.metadata() != meta:
-                    raise ValueError(f"source or layout mismatch in dense cache {path}")
                 data, scales = file.get_tensor("weight_int8"), file.get_tensor("scale_bf16")
                 rows, cols = self.src.handle(name).get_slice(name).get_shape()
                 if (data.dtype!=torch.int8 or data.shape!=(rows,cols) or scales.dtype!=torch.bfloat16

@@ -2,7 +2,7 @@
 
 # KiloArc
 
-**Run Qwen4-35B-A3B on a single Intel Arc Pro B70, at about 140 tokens/s.**
+**A dedicated inference engine for Qwen models on the Intel Arc Pro B70. Qwen4-35B-A3B runs at about 140 token/s.**
 
 [![GPU](https://img.shields.io/badge/GPU-Intel%20Arc%20Pro%20B70-0071C5?logo=intel&logoColor=white)](#requirements)
 [![Model](https://img.shields.io/badge/model-Qwen4--35B--A3B-615CED)](https://huggingface.co/Qwen/Qwen4-35B-A3B)
@@ -15,54 +15,56 @@
 
 ---
 
-KiloArc is a Linux inference engine for one model on one card. It runs the 35-billion-parameter Qwen4 mixture-of-experts model, with text, images and prompts of over 100K tokens, on a 32 GB Arc Pro B70, using its own GPU kernels.
+KiloArc is an inference engine built for one job: running Qwen models on the Intel Arc Pro B70, on Linux. Every GPU kernel is written for this card. It currently supports Qwen4-35B-A3B, the 35-billion-parameter mixture-of-experts model, with text, images and prompts of over 100K tokens in the B70's 32 GB. Support for more Qwen models is planned.
 
 | | KiloArc | llama.cpp (Vulkan), same weights |
 |---|---:|---:|
-| Generation speed | **137–140 tokens/s** | 55 tokens/s |
-| Reading a 512-token prompt | **0.19 s** | 0.48 s |
+| Generation speed | **137–140 token/s** | 55 token/s |
+| Prompt reading speed (512-token prompt) | **2,663 token/s** | 1,073 token/s |
 
-It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, about 20% faster generation).
+It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, about 15% faster generation with prompts up to 2,048 tokens, same output).
+
+## Why it is faster
+
+Both engines run the same weights and give the same answer on the reference test; the difference is how the work is done.
+
+- **Written for one model and one card.** Every GPU kernel is shaped for this model's matrices and the B70's matrix units, and compiled ahead of time for the B70.
+- **Close to the memory bandwidth.** Each generated token reads about 3.4 GB of weights. The kernels keep the card's memory busy, and the experts read 16-bit activations directly, with no extra conversion step.
+- **One submission per token.** A generation step is about 670 small GPU kernels. They are recorded once as a GPU graph and replayed with a single submission, and related steps are fused into one kernel.
+- **Prompts in batches.** Prompt tokens that go to the same expert are computed together, with dedicated kernels for the recurrent layers.
 
 ## Requirements
 
-- Linux with an **Intel Arc Pro B70** (32 GB) and its `xe` driver
+- Linux with an **Intel Arc Pro B70** (32 GB; Intel's own card or a partner card) and its `xe` driver
 - **64 GB of RAM** recommended (32 GB minimum)
-- About **50 GB of disk** for the model
-- **Python 3.13** and the **Intel oneAPI** compiler (`icpx`)
+- About **65 GB of disk** for the default weights (about 50 GB for the 4-bit ones under [Supported weights](#supported-weights))
+- **Python 3.13**
 
 ## Quick start
 
 ```bash
-# 1. Get the code and install the Python packages
-git clone https://github.com/igerry/kiloarc.git && cd kiloarc
-python3 -m venv .venv
-.venv/bin/pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
-.venv/bin/pip install -r requirements.txt
+# 1. Install (about 2 minutes). Install PyTorch for Intel GPUs first,
+#    or pip will fetch the CUDA build instead.
+python3 -m venv kiloarc-env && . kiloarc-env/bin/activate
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
+pip install kiloarc
 
-# 2. Build the GPU kernels (about 1.5 minutes)
-. /opt/intel/oneapi/setvars.sh
-make
-
-# 3. Download the model (43 GB)
-hf download Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE --local-dir models/qwen4
-
-# 4. Check that everything works (about 30 seconds)
-scripts/smoke.sh models/qwen4
+# 2. Check that everything works. The first run downloads the weights (60 GB).
+kiloarc-check Qwen/Qwen4-35B-A3B-FP8
 ```
 
-Step 4 should end with `PASS: 65 tokens match the reference`.
+Step 2 should end with `PASS: 65 tokens match the reference`. The GPU kernels come compiled for the B70 inside the package; no compiler is needed. The model goes to the Hugging Face cache (`~/.cache/huggingface`). To keep it elsewhere, run `hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir DIR` and pass `DIR` instead of the name.
 
 **Chat in the terminal**
 
 ```bash
-./kiloarc models/qwen4 --interactive
+kiloarc Qwen/Qwen4-35B-A3B-FP8 --interactive
 ```
 
 **Start the HTTP server**
 
 ```bash
-./kiloarc models/qwen4 --serve 127.0.0.1:8080
+kiloarc Qwen/Qwen4-35B-A3B-FP8 --serve 127.0.0.1:8080
 ```
 
 Any OpenAI client works. The model name is `Qwen4-35B-A3B`:
@@ -82,27 +84,66 @@ print(reply.choices[0].message.content)
 <summary><b>More options</b></summary>
 
 - `--context 131072`: the longest request in tokens, prompt plus answer (default 2,048). The startup log prints how many tokens fit in your GPU's memory, about 160,000 on a B70.
-- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 290,000 (fp8) or 500,000 (nvfp4) tokens then fit on a B70, and generation speed stays about the same. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
+- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 290,000 (fp8) or 500,000 (nvfp4) tokens then fit on a B70. Generation speed stays about the same; reading a long prompt takes up to 9% longer. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
 - `--max-num-seqs 4`: how many HTTP requests run at once (default 8). Later requests wait in a queue. Each running request needs its own context memory.
 - `--api-key KEY`: require `Authorization: Bearer KEY` on every request.
 - `--reasoning-effort high`: think before answering by default. Requests can also set `reasoning_effort`; the thinking text is returned as `reasoning_content`.
-- `--mtp`: faster greedy text generation. The output can differ slightly from a run without it.
-- `--preset fidelity`: closer to the original model, slower generation.
+- `--mtp`: faster greedy text generation, with the same output as without it. Prompts longer than 2,048 tokens gain little and can be slower.
 - `--temperature 0.7 --seed 1`: sampling instead of greedy decoding.
 - `--image photo.jpg`: ask about an image (with `--chat --text '...'`).
-- `./kiloarc --help` lists everything.
+- `kiloarc --help` lists everything.
 
 The server implements `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/models`, including streaming, `n`, `stop`, `seed`, `logprobs`, `logit_bias`, presence and frequency penalties, tools and `tool_choice`, `response_format` with JSON schemas, images as URLs or data URIs, and `previous_response_id`. Unsupported parameters return an OpenAI-style error. A `session_id` field keeps a chat's cache between requests.
 
 </details>
 
+## Supported weights
+
+KiloArc reads the weight format from the files, so no option is needed: pass the Hugging Face name or a downloaded folder. The default is Qwen's official FP8 release. Its experts are converted to 4 bits while loading, which takes no longer than loading the 4-bit weights (about 11 s). On our two test sets the answers of all five are equally good, within measurement noise, except GPTQ: on a hundred short documents its average loss is 0.8% higher.
+
+| Weights | Download | Generation, token/s | Longest request, tokens |
+|---|---:|---:|---:|
+| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (default) | 60 GB | 137.6 | 162,816 |
+| [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) | 46 GB | 137.5 | 162,816 |
+| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | 135.7 | 160,768 |
+| [intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) | 47 GB | 135.4 | 162,816 |
+| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 67 GB | 137.2 | 162,816 |
+
+Qwen's official BF16 release, [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), also runs: its experts are quantized to 4 bits dynamically while loading, the same way as the FP8 release. We do not recommend it: the download is 121 GB, twice the FP8 release, and the model that runs is the same kind of 4-bit model.
+
+`kiloarc-check` knows the reference output of each of the weights in the table. The long-prompt and attention-cache figures in this README were measured with Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE.
+
 ## Limits
 
-- Supports one GPU and one model: the [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) checkpoint.
-- Tested only on the Arc Pro B70.
-- Long prompts take time to read: about 60 s for 128K tokens. Generation slows from about 137 tokens/s on short prompts to about 84 at 128K.
+- One GPU, and so far one model: Qwen4-35B-A3B, in the weights listed under [Supported weights](#supported-weights).
+- Tested on Intel's own Arc Pro B70. Partner B70 cards have the same GPU (device ID 0xE223) and memory, so the same build runs on them, but they have not been tested; their power limits differ (160–310 W), which can change the speed.
+- Long prompts take time to read: a 128K-token prompt is read at about 2,200 token/s (about 60 s). Generation slows from about 137 token/s on short prompts to about 84 token/s at 128K.
 - No embeddings, audio or image generation endpoints.
 - The first request after the server starts, and the first request with a prompt length it has not seen before, take up to about 0.4 s longer.
+
+## Build from source
+
+Needs the Intel oneAPI compiler (`icpx`) in addition to the requirements above.
+
+```bash
+git clone https://github.com/igerry/kiloarc.git && cd kiloarc
+python3 -m venv .venv
+.venv/bin/pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu
+.venv/bin/pip install -r requirements.txt
+. /opt/intel/oneapi/setvars.sh
+make                                    # about 1.5 minutes
+scripts/smoke.sh Qwen/Qwen4-35B-A3B-FP8
+```
+
+In the source tree, `./kiloarc` takes the same options as `kiloarc`. Tests, make targets and the source layout are in [Building and testing](docs/development.md).
+
+## Documentation
+
+- [Installation and troubleshooting](docs/install.md)
+- [Command line](docs/usage.md)
+- [HTTP API](docs/http-api.md): endpoints, parameters, extensions, errors
+- [Long context](docs/long-context.md): memory, speed, smaller attention cache
+- [Building and testing](docs/development.md)
 
 ## License
 

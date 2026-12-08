@@ -50,8 +50,9 @@ class BatchedDecode:
         route.argtypes = self.ops.route_with_gate.argtypes
         route.restype = c.c_int
         self.route = route
-        self.expert_gate = self.ops.bind(getattr(lib,"qwen4_gate_xmx_shared_down"+suffix),8)
-        self.expert_down = self.ops.bind(lib.qwen4_down_xmx_bf16,8,count=True)
+        experts = self.model.layers[0].mlp.experts
+        self.expert_gate = self.ops.bind(experts.kernel(lib,"qwen4_gate_xmx_shared_down"+suffix),8)
+        self.expert_down = self.ops.bind(experts.kernel(lib,"qwen4_down_xmx_bf16"),8,count=True)
         self.delta_buffers = {}
         for i in range(len(self.model.layers)):
             if i in one.attention:

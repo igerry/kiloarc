@@ -1,5 +1,18 @@
-// Expand two signed nibbles per byte to a VNNI pair of exact BF16 integers.
-// The scale belongs to the full 32-input dot and is applied in FP32.
+// Expand two 4-bit codes per byte to a VNNI pair of exact BF16 values.
+// The scale belongs to the full 32-input dot (16 inputs for NVFP4) and is applied in FP32.
+//
+// Weight formats of the routed experts. Every format keeps the same packet
+// layout: per expert, 16-output tile and 32-input group, the codes of each
+// projection (256 bytes) followed by its scales.
+//   int4   signed INT4, one BF16 scale per 32 inputs
+//   gptq   signed INT4, one FP16 scale per 32 inputs
+//   mxfp4  E2M1, one power-of-two scale per 32 inputs (stored as BF16)
+//   nvfp4  E2M1, one E4M3 scale per 16 inputs (stored as E4M3 bytes), and one
+//          FP32 scale per expert and projection after the packets
+// E2M1 codes expand to twice their value, which keeps them integers; the
+// host halves the per-expert FP32 scales to match. E4M3 converts to FP32
+// exactly. All of these steps are exact, and every format's packets have
+// the same size.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -7,20 +20,72 @@
 #include "w8_group.hpp"
 #include <cstdio>
 #include <cstdint>
+#include <type_traits>
 
 namespace es = sycl::ext::intel::esimd;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
+enum ExpertWeights : int { int4 = 0, gptq = 1, mxfp4 = 2, nvfp4 = 3 };
+
+template<int F> struct Format {
+    static constexpr bool e2m1 = F == mxfp4 || F == nvfp4;
+    static constexpr unsigned halves = F == nvfp4 ? 2 : 1;      // scales per output and 32-input group
+    static constexpr bool global = F == nvfp4;
+    static constexpr unsigned scales = 32;                       // scale bytes per projection and group
+    static constexpr unsigned step = scales/halves;              // bytes between the two NVFP4 halves
+    static constexpr unsigned gate = 512 + 2*scales;             // 576 bytes
+    static constexpr unsigned down = 256 + scales;               // 288 bytes
+    using scale_t = std::conditional_t<F == gptq, sycl::half, bf16>;
+};
+
+// Per-expert FP32 scales follow the packets: (gate, up) pairs, or one per expert for down.
+template<int F> ESIMD_INLINE const float *global_scales(const uint8_t *packets, unsigned tiles,
+                                                        unsigned groups, unsigned stride) {
+    return reinterpret_cast<const float*>(packets + size_t(256)*tiles*groups*stride);
+}
+
+template<int F> ESIMD_INLINE es::simd<float,16> load_scales(const uint8_t *p) {
+    if constexpr (F == nvfp4) {
+        // E4M3 to FP32: sign, 4-bit exponent (bias 7), 3-bit mantissa; checkpoints have no NaN.
+        es::simd<uint32_t,16> bits = es::block_load<uint8_t,16>(p);
+        es::simd<uint32_t,16> exponent = (bits >> 3) & 15u, mantissa = bits & 7u;
+        es::simd<uint32_t,16> wide = ((bits & 0x80u) << 24) | ((exponent + 120u) << 23) | (mantissa << 20);
+        es::simd<float,16> value = wide.bit_cast_view<float>();
+        es::simd<float,16> subnormal = es::simd<float,16>(mantissa) * 0x1p-9f;
+        subnormal.merge(-subnormal, (bits & 0x80u) != 0);
+        value.merge(subnormal, exponent == 0);
+        return value;
+    } else {
+        using S = typename Format<F>::scale_t;
+        return es::block_load<S,16>(reinterpret_cast<const S*>(p));
+    }
+}
+
+template<int F=int4>
 ESIMD_INLINE es::simd<bf16,256> unpack(const uint8_t *src) {
     es::simd<uint32_t,128> codes = es::block_load<uint8_t,128>(src);
-    es::simd<uint32_t,128> aligned = ((codes << 12) & 0xf000u) | ((codes << 24) & 0xf0000000u);
-    es::simd<int16_t,256> signed_values = aligned.bit_cast_view<int16_t>();
-    es::simd<float,256> exact = signed_values >> 12;
-    return exact;
+    if constexpr (!Format<F>::e2m1) {
+        es::simd<uint32_t,128> aligned = ((codes << 12) & 0xf000u) | ((codes << 24) & 0xf0000000u);
+        es::simd<int16_t,256> signed_values = aligned.bit_cast_view<int16_t>();
+        es::simd<float,256> exact = signed_values >> 12;
+        return exact;
+    } else {
+        // Magnitudes 0..7 of E2M1 are 0, .5, 1, 1.5, 2, 3, 4, 6; twice that is
+        // 0, 1, 2, 3, 4, 6, 8, 12, whose BF16 bits are 0x3f80 + 0x40*m from m=2 on.
+        es::simd<uint32_t,128> spread = (codes & 0xfu) | ((codes << 12) & 0xf0000u);
+        es::simd<uint16_t,256> nibble = spread.bit_cast_view<uint16_t>();
+        es::simd<uint16_t,256> magnitude = nibble & 7;
+        es::simd<uint16_t,256> bits = magnitude*0x40 + 0x3f80;
+        bits.merge(es::simd<uint16_t,256>(0x3f80), magnitude == 1);
+        bits.merge(es::simd<uint16_t,256>(0), magnitude == 0);
+        bits |= (nibble & 8) << 12;
+        es::simd<bf16,256> values = bits.bit_cast_view<bf16>();
+        return values;
+    }
 }
 
 
-template<typename Activation, unsigned SharedRows=0>
+template<typename Activation, unsigned SharedRows=0, int F=int4>
 static int gate_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
         const uint8_t *packets, Activation *act, size_t tokens, char *err, size_t n,
         const bf16 *shared_input=nullptr, const int8_t *shared_weight=nullptr,
@@ -61,18 +126,30 @@ static int gate_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
             const size_t base=(size_t(ids[slot])*(inner/width)+tile%(inner/width))*(hidden/32);
             es::simd<float,width> gate=0, up=0, zero=0;
             for (unsigned g=part; g<hidden/32; g+=parts) {
-                const uint8_t *p=packets+(base+g)*576;
+                const uint8_t *p=packets+(base+g)*Format<F>::gate;
                 const bf16 *input=x+token*hidden+g*32;
                 auto a=es::block_load<bf16,width>(input);
                 auto b=es::block_load<bf16,width>(input+width);
-                auto gv=es::xmx::dpas<8,1,float>(zero,unpack(p),a);
-                auto uv=es::xmx::dpas<8,1,float>(zero,unpack(p+256),a);
-                gv=es::xmx::dpas<8,1,float>(gv,unpack(p+128),b);
-                uv=es::xmx::dpas<8,1,float>(uv,unpack(p+384),b);
-                es::simd<float,width> gs=es::block_load<bf16,width>(reinterpret_cast<const bf16*>(p+512));
-                es::simd<float,width> us=es::block_load<bf16,width>(reinterpret_cast<const bf16*>(p+544));
-                gate+=gv*gs;
-                up+=uv*us;
+                if constexpr (Format<F>::halves == 1) {
+                    auto gv=es::xmx::dpas<8,1,float>(zero,unpack<F>(p),a);
+                    auto uv=es::xmx::dpas<8,1,float>(zero,unpack<F>(p+256),a);
+                    gv=es::xmx::dpas<8,1,float>(gv,unpack<F>(p+128),b);
+                    uv=es::xmx::dpas<8,1,float>(uv,unpack<F>(p+384),b);
+                    es::simd<float,width> gs=load_scales<F>(p+512);
+                    es::simd<float,width> us=load_scales<F>(p+512+Format<F>::scales);
+                    gate+=gv*gs;
+                    up+=uv*us;
+                } else {
+                    auto g0=es::xmx::dpas<8,1,float>(zero,unpack<F>(p),a);
+                    auto g1=es::xmx::dpas<8,1,float>(zero,unpack<F>(p+128),b);
+                    auto u0=es::xmx::dpas<8,1,float>(zero,unpack<F>(p+256),a);
+                    auto u1=es::xmx::dpas<8,1,float>(zero,unpack<F>(p+384),b);
+                    constexpr unsigned g=512, u=512+Format<F>::scales, step=Format<F>::step;
+                    gate+=g0*load_scales<F>(p+g);
+                    gate+=g1*load_scales<F>(p+g+step);
+                    up+=u0*load_scales<F>(p+u);
+                    up+=u1*load_scales<F>(p+u+step);
+                }
             }
             es::slm_block_store<float,width>(part*128,gate);
             es::slm_block_store<float,width>(part*128+64,up);
@@ -81,6 +158,11 @@ static int gate_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
                 for (unsigned j=1;j<parts;++j) {
                     gate+=es::slm_block_load<float,width>(j*128);
                     up+=es::slm_block_load<float,width>(j*128+64);
+                }
+                if constexpr (Format<F>::global) {
+                    const float *scale=global_scales<F>(packets,inner/width,hidden/32,Format<F>::gate)+2*ids[slot];
+                    gate*=scale[0];
+                    up*=scale[1];
                 }
                 es::simd<Activation,width> activated = gate*up/(1.f+es::exp(-gate));
                 es::block_store(act+tile*width,activated);
@@ -123,7 +205,8 @@ extern "C" int qwen4_gate_xmx_shared_down_four(sycl::queue *q, const bf16 *x, co
 
 // A workgroup produces 16 output channels from all eight selected experts.
 // Each 288-byte packet contains 32 signed INT4 codes per output and its scale.
-extern "C" int qwen4_down_xmx_bf16(sycl::queue *q, const int64_t *ids, const float *weights,
+template<int F=int4>
+static int down_xmx(sycl::queue *q, const int64_t *ids, const float *weights,
         const uint8_t *packets, const bf16 *act, bf16 *out, const bf16 *shared,
         const uint16_t *shared_gate, const bf16 *sigmoid, size_t tokens, char *err, size_t n) {
     try {
@@ -138,12 +221,19 @@ extern "C" int qwen4_down_xmx_bf16(sycl::queue *q, const int64_t *ids, const flo
                 const size_t base=(size_t(ids[slot])*tiles+job%tiles)*groups;
                 es::simd<float,width> sum=0, zero=0;
                 for (unsigned g=part; g<groups; g+=parts) {
-                    const uint8_t *p=packets+(base+g)*288;
+                    const uint8_t *p=packets+(base+g)*Format<F>::down;
                     const bf16 *a=act+slot*inner+g*32;
-                    auto dot=es::xmx::dpas<8,1,float>(zero,unpack(p),es::block_load<bf16,width>(a));
-                    dot=es::xmx::dpas<8,1,float>(dot,unpack(p+128),es::block_load<bf16,width>(a+width));
-                    es::simd<float,width> scale=es::block_load<bf16,width>(reinterpret_cast<const bf16*>(p+256));
-                    sum+=dot*scale;
+                    if constexpr (Format<F>::halves == 1) {
+                        auto dot=es::xmx::dpas<8,1,float>(zero,unpack<F>(p),es::block_load<bf16,width>(a));
+                        dot=es::xmx::dpas<8,1,float>(dot,unpack<F>(p+128),es::block_load<bf16,width>(a+width));
+                        es::simd<float,width> scale=load_scales<F>(p+256);
+                        sum+=dot*scale;
+                    } else {
+                        auto d0=es::xmx::dpas<8,1,float>(zero,unpack<F>(p),es::block_load<bf16,width>(a));
+                        auto d1=es::xmx::dpas<8,1,float>(zero,unpack<F>(p+128),es::block_load<bf16,width>(a+width));
+                        sum+=d0*load_scales<F>(p+256);
+                        sum+=d1*load_scales<F>(p+256+Format<F>::step);
+                    }
                 }
                 const unsigned offset=thread*width*sizeof(float);
                 es::slm_block_store<float,width>(offset,sum);
@@ -151,6 +241,8 @@ extern "C" int qwen4_down_xmx_bf16(sycl::queue *q, const int64_t *ids, const flo
                 if (!part) {
                     for (unsigned j=1; j<parts; ++j)
                         sum+=es::slm_block_load<float,width>(offset+j*width*sizeof(float));
+                    if constexpr (Format<F>::global)
+                        sum*=global_scales<F>(packets,tiles,groups,Format<F>::down)[ids[slot]];
                     es::slm_block_store<float,width>(offset,sum);
                 }
                 es::barrier();
@@ -173,6 +265,12 @@ extern "C" int qwen4_down_xmx_bf16(sycl::queue *q, const int64_t *ids, const flo
         std::snprintf(err,n,"%s",ex.what());
         return 1;
     }
+}
+
+extern "C" int qwen4_down_xmx_bf16(sycl::queue *q, const int64_t *ids, const float *weights,
+        const uint8_t *packets, const bf16 *act, bf16 *out, const bf16 *shared,
+        const uint16_t *shared_gate, const bf16 *sigmoid, size_t tokens, char *err, size_t n) {
+    return down_xmx(q,ids,weights,packets,act,out,shared,shared_gate,sigmoid,tokens,err,n);
 }
 
 // Match the one-token kernel's K partitions and FP32 merge order. Each DPAS
@@ -248,12 +346,12 @@ static void counted_route_tiles(sycl::queue &q, const int64_t *ids, int32_t *map
     });
 }
 
-template<bool Gate, unsigned Batch=batch_rows, bool Packed=false, bool Serial=false>
+template<bool Gate, unsigned Batch=batch_rows, bool Packed=false, bool Serial=false, int F=int4>
 static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x,
                                const uint8_t *packets, bf16 *activated, float *down, unsigned max_tiles) {
     constexpr unsigned width=16, lanes=Batch*width, in=Gate?2048:512, out=Gate?512:2048;
     static_assert(!Serial || (Packed && !Gate));
-    constexpr unsigned parts=Serial?1:(Gate?8:4), groups=in/32, stride=Gate?576:288;
+    constexpr unsigned parts=Serial?1:(Gate?8:4), groups=in/32, stride=Gate?Format<F>::gate:Format<F>::down;
     constexpr unsigned part_bytes=lanes*sizeof(float)*(Gate?2:1);
     q.parallel_for(sycl::nd_range<1>(size_t(max_tiles)*(out/width)*parts,parts),
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -267,13 +365,16 @@ static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x
         es::simd<float,lanes> sum=0, up=0;
         for (unsigned g=part; g<groups; g+=parts) {
             const uint8_t *p=packets+(base+g)*stride;
-            auto w0 = unpack(p), w1 = unpack(p+128);
+            auto w0 = unpack<F>(p), w1 = unpack<F>(p+128);
             es::simd<bf16,256> u0,u1;
-            es::simd<float,width> scale=es::block_load<bf16,width>(reinterpret_cast<const bf16*>(p+(Gate?512:256)));
-            es::simd<float,width> us;
+            constexpr unsigned scales=Gate?512:256, step=Format<F>::step;
+            es::simd<float,width> scale=load_scales<F>(p+scales), scale1;
+            es::simd<float,width> us, us1;
+            if constexpr (Format<F>::halves == 2) scale1=load_scales<F>(p+scales+step);
             if constexpr (Gate) {
-                u0=unpack(p+256); u1=unpack(p+384);
-                us=es::block_load<bf16,width>(reinterpret_cast<const bf16*>(p+544));
+                u0=unpack<F>(p+256); u1=unpack<F>(p+384);
+                us=load_scales<F>(p+scales+Format<F>::scales);
+                if constexpr (Format<F>::halves == 2) us1=load_scales<F>(p+scales+Format<F>::scales+step);
             }
             #pragma unroll
             for (unsigned start=0; start<Batch; start+=8) {
@@ -294,17 +395,36 @@ static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x
                     }
                 }
                 es::simd<float,8*width> zero=0;
-                auto dot=es::xmx::dpas<8,8,float>(zero,w0,a);
-                dot=es::xmx::dpas<8,8,float>(dot,w1,b);
-                #pragma unroll
-                for (unsigned m=0; m<8; ++m)
-                    sum.template select<width,1>((start+m)*width)+=dot.template select<width,1>(m*width)*scale;
-                if constexpr (Gate) {
-                    auto ud=es::xmx::dpas<8,8,float>(zero,u0,a);
-                    ud=es::xmx::dpas<8,8,float>(ud,u1,b);
+                if constexpr (Format<F>::halves == 1) {
+                    auto dot=es::xmx::dpas<8,8,float>(zero,w0,a);
+                    dot=es::xmx::dpas<8,8,float>(dot,w1,b);
                     #pragma unroll
                     for (unsigned m=0; m<8; ++m)
-                        up.template select<width,1>((start+m)*width)+=ud.template select<width,1>(m*width)*us;
+                        sum.template select<width,1>((start+m)*width)+=dot.template select<width,1>(m*width)*scale;
+                    if constexpr (Gate) {
+                        auto ud=es::xmx::dpas<8,8,float>(zero,u0,a);
+                        ud=es::xmx::dpas<8,8,float>(ud,u1,b);
+                        #pragma unroll
+                        for (unsigned m=0; m<8; ++m)
+                            up.template select<width,1>((start+m)*width)+=ud.template select<width,1>(m*width)*us;
+                    }
+                } else {
+                    auto d0=es::xmx::dpas<8,8,float>(zero,w0,a);
+                    auto d1=es::xmx::dpas<8,8,float>(zero,w1,b);
+                    #pragma unroll
+                    for (unsigned m=0; m<8; ++m) {
+                        sum.template select<width,1>((start+m)*width)+=d0.template select<width,1>(m*width)*scale;
+                        sum.template select<width,1>((start+m)*width)+=d1.template select<width,1>(m*width)*scale1;
+                    }
+                    if constexpr (Gate) {
+                        auto e0=es::xmx::dpas<8,8,float>(zero,u0,a);
+                        auto e1=es::xmx::dpas<8,8,float>(zero,u1,b);
+                        #pragma unroll
+                        for (unsigned m=0; m<8; ++m) {
+                            up.template select<width,1>((start+m)*width)+=e0.template select<width,1>(m*width)*us;
+                            up.template select<width,1>((start+m)*width)+=e1.template select<width,1>(m*width)*us1;
+                        }
+                    }
                 }
             }
         }
@@ -319,6 +439,13 @@ static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x
                     sum+=es::slm_block_load<float,lanes>(j*part_bytes);
                     if constexpr (Gate) up+=es::slm_block_load<float,lanes>(j*part_bytes+lanes*sizeof(float));
                 }
+            }
+            if constexpr (Format<F>::global) {
+                const float *global=global_scales<F>(packets,out/width,groups,stride);
+                if constexpr (Gate) {
+                    sum*=global[2*expert];
+                    up*=global[2*expert+1];
+                } else sum*=global[expert];
             }
             if constexpr (Gate) sum=sum*up/(1.f+es::exp(-sum));
             if constexpr (Packed && Gate) {
@@ -345,7 +472,7 @@ static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x
     });
 }
 
-template<unsigned Batch, bool Packed=false, bool SerialDown=false, bool Limited=false>
+template<unsigned Batch, bool Packed=false, bool SerialDown=false, bool Limited=false, int F=int4>
 static int grouped_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
         const int64_t *order, const float *weights, const uint8_t *gate_up, const uint8_t *down,
         int32_t *map, bf16 *act, float *partial, bf16 *out, const bf16 *shared,
@@ -357,8 +484,8 @@ static int grouped_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
             if constexpr (Batch == 8) route_tiles(*q,ids,order,map,slots,max_tiles);
             else throw std::invalid_argument("16-slot projection requires counted routes");
         } else counted_route_tiles<Batch,Limited>(*q,ids,map,slots,max_tiles,valid_tokens);
-        grouped_projection<true,Batch,Packed>(*q,map,x,gate_up,act,partial,max_tiles);
-        grouped_projection<false,Batch,Packed,SerialDown>(*q,map,act,down,act,partial,max_tiles);
+        grouped_projection<true,Batch,Packed,false,F>(*q,map,x,gate_up,act,partial,max_tiles);
+        grouped_projection<false,Batch,Packed,SerialDown,F>(*q,map,act,down,act,partial,max_tiles);
         q->parallel_for(sycl::range<1>(tokens*2048/16),[=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
             const unsigned token=id[0]/128, col=id[0]%128*16;
             if constexpr (Limited) {
@@ -429,3 +556,53 @@ extern "C" int qwen4_counted_xmx8_packed_limited(sycl::queue *q, const bf16 *x, 
     return grouped_xmx<8,true,true,true>(q,x,ids,order,weights,gate_up,down,map,act,partial,out,
                                          shared,shared_gate,sigmoid,tokens,err,n,valid_tokens);
 }
+
+// The same entry points for the other expert weight formats, named with a suffix.
+#define QWEN4_EXPERT_FORMAT(F, SUFFIX) \
+extern "C" int qwen4_gate_xmx_bf16_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const uint8_t *packets, bf16 *act, size_t tokens, char *err, size_t n) { \
+    return gate_xmx<bf16,0,F>(q,x,ids,packets,act,tokens,err,n); \
+} \
+extern "C" int qwen4_gate_xmx_shared_down_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
+        const bf16 *scales, bf16 *out, char *err, size_t n) { \
+    return gate_xmx<bf16,1,F>(q,x,ids,packets,act,1,err,n,shared_input,weight,scales,out); \
+} \
+extern "C" int qwen4_gate_xmx_shared_down_pair_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
+        const bf16 *scales, bf16 *out, char *err, size_t n) { \
+    return gate_xmx<bf16,2,F>(q,x,ids,packets,act,2,err,n,shared_input,weight,scales,out); \
+} \
+extern "C" int qwen4_gate_xmx_shared_down_four_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const uint8_t *packets, bf16 *act, const bf16 *shared_input, const int8_t *weight, \
+        const bf16 *scales, bf16 *out, char *err, size_t n) { \
+    return gate_xmx<bf16,4,F>(q,x,ids,packets,act,4,err,n,shared_input,weight,scales,out); \
+} \
+extern "C" int qwen4_down_xmx_bf16_##SUFFIX(sycl::queue *q, const int64_t *ids, const float *weights, \
+        const uint8_t *packets, const bf16 *act, bf16 *out, const bf16 *shared, \
+        const uint16_t *shared_gate, const bf16 *sigmoid, size_t tokens, char *err, size_t n) { \
+    return down_xmx<F>(q,ids,weights,packets,act,out,shared,shared_gate,sigmoid,tokens,err,n); \
+} \
+extern "C" int qwen4_counted_xmx8_packed_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const int64_t *order, const float *weights, const uint8_t *gate_up, const uint8_t *down, \
+        int32_t *map, bf16 *act, float *partial, bf16 *out, const bf16 *shared, \
+        const uint16_t *shared_gate, const bf16 *sigmoid, size_t tokens, char *err, size_t n) { \
+    return grouped_xmx<8,true,true,false,F>(q,x,ids,order,weights,gate_up,down,map,act,partial,out, \
+                                            shared,shared_gate,sigmoid,tokens,err,n); \
+} \
+extern "C" int qwen4_counted_xmx8_packed_limited_##SUFFIX(sycl::queue *q, const bf16 *x, const int64_t *ids, \
+        const int64_t *order, const float *weights, const uint8_t *gate_up, const uint8_t *down, \
+        int32_t *map, bf16 *act, float *partial, bf16 *out, const bf16 *shared, \
+        const uint16_t *shared_gate, const bf16 *sigmoid, const int64_t *valid_tokens, \
+        size_t tokens, char *err, size_t n) { \
+    if (order || !valid_tokens) { \
+        std::snprintf(err,n,"bounded prompts require counted expert routes and a device length"); \
+        return 1; \
+    } \
+    return grouped_xmx<8,true,true,true,F>(q,x,ids,order,weights,gate_up,down,map,act,partial,out, \
+                                           shared,shared_gate,sigmoid,tokens,err,n,valid_tokens); \
+}
+
+QWEN4_EXPERT_FORMAT(gptq, gptq)
+QWEN4_EXPERT_FORMAT(mxfp4, mxfp4)
+QWEN4_EXPERT_FORMAT(nvfp4, nvfp4)

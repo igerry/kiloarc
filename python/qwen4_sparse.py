@@ -137,6 +137,13 @@ def sparse_decode_values(ops, block, q, gate, keys, values, query, pools, pos, s
             and query.shape == (1,1,4,128) and query.dtype == pools.dtype == torch.bfloat16):
         return ops.sparse_attention(q,keys,values,gate,pos,query,pools,slots,block.scaling)
     indices = select(indexer,query,pools[:,:max(1,slots//ratio)],(pos+1).view(1,1))
+    if getattr(ops,"invariant_qsa",None) is not None and q.size(2)==1 and indices.size(-1)<=2051:
+        # Selected keys are in KV order; below the token budget they are all
+        # the keys, so this equals dense decode bit for bit.
+        index = indices.reshape(-1).clamp_min(0)
+        selected_keys,selected_values = (tensor.index_select(2,index) for tensor in (keys,values))
+        last = (indices>=0).sum().reshape(1)-1
+        return ops.invariant_attention(q,selected_keys,selected_values,gate,last,indices.size(-1),block.scaling)
     if native and indices.size(-1)>128:
         index = indices.reshape(-1).clamp_min(0)
         selected_keys,selected_values = (tensor.index_select(2,index) for tensor in (keys,values))
@@ -218,7 +225,7 @@ class SparseCachedAttention(CachedAttention):
         if dense and self.deferred_rows is not None:
             return self.attend(q,gate,pos,mask,self.keys,self.values),self.decode_o
         ratio = self.indexer.compress_ratio
-        if (not dense and self.deferred_rows is not None and self.ops.index_update is not None
+        if (not dense and self.ops.index_update is not None
                 and ratio == 4 and self.tail.shape == (1, 4, 256)
                 and (self.indexer.index_n_heads, self.indexer.index_kv_heads, self.indexer.index_head_dim)
                     == (4, 1, 128)):

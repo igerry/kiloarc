@@ -50,14 +50,11 @@ class MappedInputRows:
         if (self.embedding.dtype != torch.bfloat16 or self.embedding.size(1) != 2048
                 or not self.embedding.is_contiguous() or table.scale.numel() != 1):
             raise ValueError("unexpected host input embedding")
-        for i, shard in enumerate(self.shards):
-            if (shard.dtype != torch.float8_e4m3fn or not shard.is_contiguous() or shard.size(1) != self.width
-                    or shard.size(0) > self.height or (i + 1 < table.parts and shard.size(0) != self.height)):
-                raise ValueError("unexpected PLE shard layout")
+        from qwen4_prompt_ple import ple_addresses
+        self.addresses, self.block_addresses = ple_addresses(table, self.shards)
+        self.format = table.format
         self.total_rows = sum(s.size(0) for s in self.shards)
-        self.addresses = (c.c_void_p * len(self.shards))(*(s.data_ptr() for s in self.shards))
-        codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn)
-        self.lut = (codes.float() * table.scale).bfloat16()
+        self.lut = table.lut()
 
     def fill(self, tokens, rows, out):
         n = len(tokens)
@@ -67,7 +64,8 @@ class MappedInputRows:
         ids = (c.c_int64 * n)(*tokens)
         indices = (c.c_int64 * len(rows))(*rows)
         self.stage_rows(self.embedding.data_ptr(), self.addresses, self.lut.data_ptr(), ids, indices,
-                        out.data_ptr(), n, len(rows) // n, self.height, self.width)
+                        out.data_ptr(), n, len(rows) // n, self.height, self.width,
+                        self.block_addresses, self.format)
 
 
 class HostDecodeInput:
@@ -78,7 +76,7 @@ class HostDecodeInput:
         array = lambda values: (c.c_int64*len(values))(*values)
         self.mult, self.sizes, self.offsets = map(array,(ple.mult,ple.sizes,ple.offsets))
         self.fill = library.qwen4_stage_one
-        self.fill.argtypes = [c.c_void_p]*7 + [c.c_int64]*4 + [c.c_size_t]*3
+        self.fill.argtypes = [c.c_void_p]*7 + [c.c_int64]*4 + [c.c_size_t]*3 + [c.c_void_p, c.c_int]
         self.fill.restype = None
         self.args = (mapped.embedding.data_ptr(),mapped.addresses,mapped.lut.data_ptr(),
                      self.mult,self.sizes,self.offsets,self.buffer.data_ptr())
@@ -94,7 +92,8 @@ class HostDecodeInput:
             raise ValueError("input token outside embedding table")
         prev = history[pos-1] if pos else self.ple.eos
         older = history[pos-2] if pos>1 and prev!=self.ple.eos else self.ple.eos
-        self.fill(*self.args,token,prev,older,pos,self.ple.heads,self.height,self.width)
+        self.fill(*self.args,token,prev,older,pos,self.ple.heads,self.height,self.width,
+                  self.mapped.block_addresses,self.mapped.format)
 
 
 class StagedInputs:
@@ -198,6 +197,11 @@ class CachedAttention:
 
     def attend(self, q, gate, pos, mask, cache_keys, cache_values, *, dense_av=True, compatible=False):
         block = self.block
+        if (getattr(self.ops,"invariant_qsa",None) is not None and q.size(2)==1
+                and getattr(self.ops,"sigmoid_lut",None) is not None):
+            # Same arithmetic for every slot count: the generation limit,
+            # MTP and batching do not change a request's output.
+            return self.ops.invariant_attention(q,cache_keys,cache_values,gate,pos,mask.numel(),block.scaling)
         if mask.numel()>128 and getattr(self.ops,"native_qsa",None) is not None:
             return self.ops.native_attention(q,cache_keys,cache_values,gate,pos,mask.numel(), block.scaling, mask=mask,
                                              dense=dense_av and self.use_dense_av,

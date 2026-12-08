@@ -47,7 +47,12 @@ def install_experts(model, path: Path):
 
 
 class PackedRoutedExperts(torch.nn.Module):
-    """Keep compressed-tensors int4 expert matrices on XPU across decode steps."""
+    """Keep 4-bit routed expert matrices on XPU across decode steps.
+
+    The original kernels take compressed-tensors INT4 group-32 experts. The XMX
+    kernels with BF16 intermediates also take the other formats of
+    qwen4_checkpoint (one set of kernels per format, named with its suffix).
+    """
     def __init__(self, src, prefix, device, launch, tiled=False, gate_library=None, bf16_shared=None,
                  bf16_intermediate=False, count_routes=False, expert_rows=8):
         super().__init__()
@@ -60,8 +65,16 @@ class PackedRoutedExperts(torch.nn.Module):
         self.count_routes, self.expert_rows = count_routes, expert_rows
         self.group = 32
         self.num_experts = 256
-        first = src.tensor(f"{prefix}.0.gate_proj.weight_shape")
-        self.inner, self.hidden = (int(x) for x in first)
+        from qwen4_checkpoint import ExpertReader
+        self.reader = ExpertReader(src, prefix, device, gate_library)
+        self.format = self.reader.format
+        if self.reader.layout == "int4":
+            first = src.tensor(f"{prefix}.0.gate_proj.weight_shape")
+            self.inner, self.hidden = (int(x) for x in first)
+        else:
+            self.inner, self.hidden = 512, 2048
+            if gate_library is None or not (bf16_intermediate and count_routes and expert_rows == 8):
+                raise ValueError(f"{self.reader.layout} experts require the default B70 configuration")
         layout = ((self.inner, self.hidden), (self.inner, self.hidden), (self.hidden, self.inner))
         self.xmx_gate = None
         if gate_library is not None:
@@ -84,46 +97,77 @@ class PackedRoutedExperts(torch.nn.Module):
                     dest[i:i+16].copy_(chunk.view(16, rows, width))
                 self.register_buffer(f"{proj}_{suffix}", dest, persistent=False)
 
+    def kernel(self, library, name):
+        """This expert format's variant of a kernel entry point."""
+        return getattr(library, name + self.format.suffix)
+
     def _load_gate_packets(self, src, prefix, device, library):
-        from qwen4_w4a8 import _read_projection
-        self.xmx_gate = library.qwen4_gate_xmx_bf16 if self.bf16_intermediate else library.qwen4_gate_xmx
+        fmt = self.format
+        kernel = lambda name: self.kernel(library, name)
+        self.xmx_gate = kernel("qwen4_gate_xmx_bf16") if self.bf16_intermediate else library.qwen4_gate_xmx
         self.xmx_gate.argtypes = [c.c_void_p]*5 + [c.c_size_t, c.c_char_p, c.c_size_t]
         self.xmx_gate.restype = c.c_int
         if self.bf16_intermediate:
-            self.gate_shared_down = library.qwen4_gate_xmx_shared_down
+            self.gate_shared_down = kernel("qwen4_gate_xmx_shared_down")
             self.gate_shared_down.argtypes = [c.c_void_p]*9 + [c.c_char_p, c.c_size_t]
             self.gate_shared_down.restype = c.c_int
-            self.finish = library.qwen4_down_xmx_bf16
+            self.finish = kernel("qwen4_down_xmx_bf16")
             self.finish.argtypes = [c.c_void_p]*9 + [c.c_size_t, c.c_char_p, c.c_size_t]
             self.grouped = (getattr(library,f"qwen4_counted_xmx{self.expert_rows}") if self.count_routes
                             else library.qwen4_grouped_xmx)
             self.packed_expert_tiles = (self.count_routes and self.expert_rows == 8 and
                                         hasattr(library,"qwen4_counted_xmx8_packed"))
             if self.packed_expert_tiles:
-                self.grouped = library.qwen4_counted_xmx8_packed
+                self.grouped = kernel("qwen4_counted_xmx8_packed")
             self.grouped.argtypes = [c.c_void_p]*14 + [c.c_size_t, c.c_char_p, c.c_size_t]
             self.grouped.restype = c.c_int
-            self.register_buffer("down_packets", torch.empty((256,128,16,144), dtype=torch.int16, device=device),
+            self.register_buffer("down_packets", self._packets((256,128,16,128+fmt.scale_words), 1, device),
                                  persistent=False)
         else:
             self.finish = library.qwen4_w4_down
             self.finish.argtypes = [c.c_void_p]*10 + [c.c_size_t]*4 + [c.c_char_p, c.c_size_t]
         self.finish.restype = c.c_int
-        self.register_buffer("gate_packets", torch.empty((256,32,64,288), dtype=torch.int16, device=device),
+        self.register_buffer("gate_packets", self._packets((256,32,64,256+2*fmt.scale_words), 2, device),
                              persistent=False)
         def pairs(words):
             # Each BF16 DPAS consumes two adjacent K weights per output row.
             tiles = words.shape[:-1]
             return (words.view(torch.uint8).reshape(*tiles,4,16,4).transpose(-2,-1)
                     .contiguous().reshape(*tiles,256).view(torch.int16))
+        def tiles(words, scales):
+            # Eight K nibbles of one output occupy a complete DPAS source dword.
+            size, rows, cols = words.size(0), words.size(1), words.size(2)*8
+            words = words.reshape(size, rows//16, 16, cols//32, 4).permute(0, 1, 3, 4, 2)
+            # Scale bytes per tile and group: each half (NVFP4) holds 16 outputs.
+            halves, width = 32 // fmt.group, fmt.scale_dtype.itemsize
+            scales = (scales.contiguous().view(torch.uint8).reshape(size, rows//16, 16, cols//32, halves, width)
+                      .permute(0, 1, 3, 4, 2, 5).flatten(-3).contiguous().view(torch.int16))
+            return pairs(words.contiguous().flatten(-2).view(torch.int16)), scales
+        read = self.reader.read
         for first in range(0,256,8):
-            ids = range(first,first+8)
-            g, gs = _read_projection(src, prefix, ids, "gate", 512, 2048)
-            u, us = _read_projection(src, prefix, ids, "up", 512, 2048)
-            self.gate_packets[first:first+8].copy_(torch.cat((pairs(g),pairs(u),gs,us),dim=-1))
+            g, gs, gg = read("gate", first, 8, 512, 2048)
+            u, us, ug = read("up", first, 8, 512, 2048)
+            (g, gs), (u, us) = tiles(g, gs), tiles(u, us)
+            self.gate_packets[first:first+8].copy_(torch.cat((g,u,gs,us),dim=-1))
+            if fmt.has_global:
+                self.gate_globals[first:first+8].copy_(torch.stack((gg,ug),dim=-1))
             if self.bf16_intermediate:
-                d, ds = _read_projection(src, prefix, ids, "down", 2048, 512)
-                self.down_packets[first:first+8].copy_(torch.cat((pairs(d),ds),dim=-1))
+                d, ds, dg = read("down", first, 8, 2048, 512)
+                d, ds = tiles(d, ds)
+                self.down_packets[first:first+8].copy_(torch.cat((d,ds),dim=-1))
+                if fmt.has_global:
+                    self.down_globals[first:first+8].copy_(dg)
+
+    def _packets(self, shape, globals_per_expert, device):
+        """Packet buffer; NVFP4 keeps its FP32 per-expert scales right after the packets."""
+        if not self.format.has_global:
+            return torch.empty(shape, dtype=torch.int16, device=device)
+        body = torch.Size(shape).numel()
+        storage = torch.empty(body*2 + 256*globals_per_expert*4, dtype=torch.uint8, device=device)
+        name = "gate_globals" if globals_per_expert == 2 else "down_globals"
+        tail = storage[body*2:].view(torch.float32)
+        setattr(self, name, tail.view(256, 2) if globals_per_expert == 2 else tail)
+        return storage[:body*2].view(torch.int16).view(shape)
 
     def _forward_xmx(self, x, ids, prob, shared, shared_projection):
         if x.dtype != torch.bfloat16 or ids.size(1) != 8:
@@ -131,13 +175,15 @@ class PackedRoutedExperts(torch.nn.Module):
         inputs = x.contiguous()
         route_ids, weights = ids.contiguous(), prob.float().contiguous()
         n = inputs.size(0)
+        from qwen4_dense_w8 import dispatch_rows
+        grouped = self.bf16_intermediate and dispatch_rows(n) >= 64
         # Counted expert tiles can have one partially occupied tile per expert.
-        tile_rows = n + self.num_experts if (n >= 64 and self.bf16_intermediate and self.packed_expert_tiles) else n
+        tile_rows = n + self.num_experts if (grouped and self.packed_expert_tiles) else n
         act = inputs.new_empty((tile_rows,8,self.inner), dtype=x.dtype if self.bf16_intermediate else torch.float32)
         out = inputs.new_empty(inputs.shape, dtype=x.dtype if self.bf16_intermediate or shared is not None else torch.float32)
         queue = torch.xpu.current_stream(x.device).sycl_queue
         error = c.create_string_buffer(256)
-        if self.bf16_intermediate and n >= 64:
+        if grouped:
             slots = route_ids.numel()
             order = None if self.count_routes else route_ids.flatten().argsort()
             # Each tile stores one expert ID and its route slots. Each expert can

@@ -36,7 +36,7 @@ class DecodeOps:
             from qwen4_bf16 import BlockLinear
             self.qsa_fixed = BlockLinear.bind(library, fixed_stride=True)
         self.stage_rows = library.qwen4_stage_rows
-        self.stage_rows.argtypes = [c.c_void_p] * 6 + [c.c_size_t] * 4
+        self.stage_rows.argtypes = [c.c_void_p] * 6 + [c.c_size_t] * 4 + [c.c_void_p, c.c_int]
         self.stage_rows.restype = None
         self.inject = self.bind(library.qwen4_inject, 4, count=True)
         self.ple_gate = self.bind(library.qwen4_ple_gate,5)
@@ -106,6 +106,10 @@ class DecodeOps:
             self.sparse_prompt_rows.argtypes = [c.c_void_p]*11+[c.c_size_t]*5+[c.c_int,c.c_float,c.c_char_p,c.c_size_t]
             self.sparse_prompt_rows.restype = c.c_int
         self.native_dense_qsa = None
+        self.invariant_qsa = getattr(library, "qwen4_invariant_qsa", None)
+        if self.invariant_qsa is not None:
+            self.invariant_qsa.argtypes = [c.c_void_p]*10+[c.c_size_t]*2+[c.c_float,c.c_char_p,c.c_size_t]
+            self.invariant_qsa.restype = c.c_int
         self.index_update = getattr(library, "qwen4_index_update", None)
         if self.index_update is not None:
             self.index_update.argtypes = [c.c_void_p]*10+[c.c_float,c.c_char_p,c.c_size_t]
@@ -441,6 +445,25 @@ class DecodeOps:
             raise RuntimeError(error.value.decode())
         return out
 
+    def invariant_attention(self, q, keys, values, gate, positions, slots, scale):
+        """One-row dense decode QSA that depends on the causal length only."""
+        if qwen4_kv.is_rows(keys):
+            keys, values = qwen4_kv.dense(keys[:, :, :slots], values[:, :, :slots])
+        q = q.contiguous()
+        capacity = keys.size(2)
+        if (q.numel() != 4096 or gate.stride(-2) != 512 or gate.stride(-1) != 1
+                or not keys.is_contiguous() or not values.is_contiguous()):
+            raise ValueError("unexpected invariant QSA layout")
+        out = q.new_empty((1,1,4096))
+        scores = q.new_empty((16,slots))
+        probabilities = q.new_empty((16,(slots+15)//16*16))
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(q.device).sycl_queue
+        tensors = (q,keys,values,gate,self.sigmoid_lut,positions,scores,out,probabilities)
+        if self.invariant_qsa(queue,*(t.data_ptr() for t in tensors),slots,capacity,scale,error,len(error)):
+            raise RuntimeError(error.value.decode())
+        return out
+
     def native_attention(self, q, keys, values, gate, positions, slots, scale, mask=None, *, dense=False, sparse=False, compatible=False):
         if qwen4_kv.is_rows(keys):
             keys, values = qwen4_kv.dense(keys[:, :, :slots], values[:, :, :slots])
@@ -532,6 +555,10 @@ class DecodeOps:
             status = gather(queue,*(v.data_ptr() for v in tensors),keys.size(2),pitch,error,len(error))
         if status:
             raise RuntimeError(error.value.decode())
+        if self.invariant_qsa is not None:
+            # Below the token budget every key is selected in KV order, so
+            # this matches dense decode exactly.
+            return self.invariant_attention(q,selected_keys,selected_values,gate,last,pitch,scale)
         return self.native_attention(q,selected_keys,selected_values,gate,last,pitch,scale,sparse=True)
 
     def sparse_attention_pair(self, q, keys, values, gate, positions, query, pools, slots, scale):
@@ -561,6 +588,12 @@ class DecodeOps:
             status = self.live_gather_pair(queue,*(t.data_ptr() for t in tensors),keys.size(2),pitch,error,len(error))
         if status:
             raise RuntimeError(error.value.decode())
+        if self.invariant_qsa is not None:
+            # Each row repeats the one-row arithmetic, so speculation does
+            # not change the result.
+            return torch.cat([self.invariant_attention(q[:,:,j:j+1],selected_keys[j:j+1],selected_values[j:j+1],
+                                                       gate[:,j:j+1],last[j:j+1],pitch,scale)
+                              for j in range(2)],dim=1)
         grouped = q.transpose(1,2).reshape(2,2,8,256)
         dots = torch.matmul(grouped,selected_keys.transpose(-1,-2)).contiguous()
         out = q.new_empty((1,2,4096))

@@ -5,16 +5,19 @@ from itertools import chain
 from unittest.mock import patch
 
 import torch
+from torch import nn
 from transformers.cache_utils import DynamicCache
 
 import qwen4_kv
-from qwen4_dense_w8 import W8Linear
+from qwen4_dense_w8 import W8Linear, per_request_dispatch
 from qwen4_long_prompt import dense_causal_values
 from qwen4_sparse import prefill_index
 from qwen4_static import deterministic_prefill_mode
 
 def supports_prefill(engine, length):
-    return (17<=length<=64
+    # Below 64 tokens every row-count dependent kernel takes its short-prompt
+    # form, which batched prefill reproduces with per_request_dispatch.
+    return (17<=length<64
             and all(isinstance(layer.self_attn.q_proj,W8Linear) for layer in engine.model.layers
                     if hasattr(layer,"self_attn"))
             and all(getattr(layer.linear_attn,"prompt_rows",None) is not None
@@ -63,7 +66,18 @@ def batch_prefill(engine, inputs, *, all_hidden=False):
                           for x,y,cache in zip(hidden_states.split(sizes,dim=1),ids.split(sizes,dim=1),
                                                caches,strict=True)],dim=1)
 
-    with deterministic_prefill_mode(engine.deterministic), ExitStack() as stack:
+    def per_request(forward, x, *args, **kwargs):
+        # oneDNN picks its blocking from the row count, so a BF16 projection
+        # of the joined rows can round differently from the same rows alone.
+        dim = x.dim()-2
+        if x.dim()<2 or x.size(dim)!=sum(sizes):
+            return forward(x,*args,**kwargs)
+        return torch.cat([forward(part.contiguous(),*args,**kwargs) for part in x.split(sizes,dim=dim)],dim=dim)
+
+    with deterministic_prefill_mode(engine.deterministic), per_request_dispatch(max(sizes)), ExitStack() as stack:
+        for module in model.modules():
+            if type(module) is nn.Linear:
+                stack.enter_context(patch.object(module,"forward",partial(per_request,module.forward)))
         for layer in model.layers:
             if layer.ple is not None:
                 stack.enter_context(patch.object(layer.ple,"forward",partial(ple,layer.ple.forward)))

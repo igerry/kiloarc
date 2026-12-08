@@ -140,12 +140,12 @@ class BucketPrompt(LongPrompt):
         self.conv_taps = self.positions.new_tensor([-4,-3,-2,-1])
         ple = run.model.layers[1].ple
         self.ple_taps = torch.arange(-ple.short_conv_state_len,0,device=self.positions.device)
-        kernel = run.ops.library.qwen4_counted_xmx8_packed_limited
+        self.experts = [layer.mlp.experts for layer in run.model.layers]
+        kernel = self.experts[0].kernel(run.ops.library, "qwen4_counted_xmx8_packed_limited")
         kernel.argtypes = [c.c_void_p]*15 + [c.c_size_t,c.c_char_p,c.c_size_t]
         kernel.restype = c.c_int
         self.grouped = kernel
         self.rows = run.ops.bind(run.ops.library.delta_rows_limited,8,count=True)
-        self.experts = [layer.mlp.experts for layer in run.model.layers]
         if not all(expert.packed_expert_tiles for expert in self.experts):
             raise ValueError("prompt buckets require packed counted experts")
 

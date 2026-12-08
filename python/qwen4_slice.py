@@ -1,8 +1,9 @@
 """Generate a four-layer replay with real 35B hidden states and expert choices.
 
-The supported input is the Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE compressed-tensors checkpoint
-(W4A16 routed experts with the FP8 n-gram embedding table).
-Only the first four decoder layers run. Experts and PLE rows are read on demand.
+Checkpoint access for every supported Qwen4-35B-A3B checkpoint (see qwen4_checkpoint).
+The four-layer replay itself needs INT4 group-32 experts, such as those of
+Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE. Only the first four decoder layers run.
+Experts and PLE rows are read on demand.
 """
 import argparse
 from contextlib import ExitStack
@@ -39,20 +40,43 @@ class Checkpoint:
     def rows(self, name, start, end):
         return self.handle(name).get_slice(name)[start:end]
 
+    def quantization_config(self):
+        config = json.loads((self.root / "config.json").read_text())
+        return config.get("quantization_config") or {}
+
 
 class Rows(nn.Module):
-    """Small gathers from the original, possibly sharded FP8 embedding."""
+    """Small gathers from the original, possibly sharded embedding.
+
+    Sharded n-gram tables are FP8 with one scale, MXFP8 or BF16 (qwen4_checkpoint).
+    """
     def __init__(self, src, base, parts, dtype):
         super().__init__()
+        from qwen4_checkpoint import PLE_FP8, PLE_MXFP8, ple_layout
         self.src, self.base, self.parts, self.dtype = src, base, parts, dtype
         self.register_buffer("weight", torch.empty(0), persistent=False)  # HF chooses lookup device here
         first = self.name(0)
         self.height = src.handle(first).get_slice(first).get_shape()[0]
-        self.scale = src.tensor(base + ".weight_scale").float() if parts > 1 else 1.0
+        self.format = ple_layout(src, base, parts) if parts > 1 else None
+        self.scale = (src.tensor(base + ".weight_scale").float() if self.format == PLE_FP8
+                      else torch.ones(1) if parts > 1 else 1.0)
+        self.mxfp8 = self.format == PLE_MXFP8
         self.tables = {}
+        self.block_scales = {}
 
     def name(self, shard):
         return f"{self.base}.shard_{shard}.weight" if self.parts > 1 else self.base + ".weight"
+
+    def block_scale(self, shard):
+        """MXFP8 exponents of one shard, one per 32 values of a row."""
+        if shard not in self.block_scales:
+            self.block_scales[shard] = self.src.tensor(f"{self.base}.shard_{shard}.weight_scale")
+        return self.block_scales[shard]
+
+    def lut(self):
+        """BF16 value of each FP8 code, scaled for FP8 tables and unscaled for MXFP8 ones."""
+        codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+        return (codes * self.scale).bfloat16()
 
     def forward(self, ids):
         indices = ids.flatten().to(device="cpu", dtype=torch.long)
@@ -74,9 +98,15 @@ class Rows(nn.Module):
                 selected = table.view(torch.uint8).index_select(0, rows).view(table.dtype)
             else:
                 selected = table.index_select(0, rows)
+            selected = selected.float()
+            if self.mxfp8:
+                # MXFP8: one power-of-two scale per 32 values of a row.
+                exponents = self.block_scale(shard).index_select(0, rows).int() - 127
+                factor = torch.ldexp(torch.ones(exponents.shape), exponents)
+                selected = (selected.view(len(rows), -1, 32) * factor.unsqueeze(-1)).view(len(rows), -1)
             if gathered is None:
                 gathered = torch.empty((indices.numel(), table.size(1)), dtype=torch.float32, device="cpu")
-            gathered.index_copy_(0, positions, selected.float())
+            gathered.index_copy_(0, positions, selected)
         if gathered is None:
             width = self.src.handle(self.name(0)).get_slice(self.name(0)).get_shape()[1]
             return torch.empty((*ids.shape, width), dtype=self.dtype, device=ids.device)
@@ -115,10 +145,6 @@ def load_backbone(src, num_layers, device, dtype, make_experts, dense_loader=Non
     cfg = Qwen4MoeConfig.from_pretrained(src.root, local_files_only=True).text_config
     if cfg.hidden_size != 2048 or cfg.num_experts != 256 or cfg.num_experts_per_tok != 8:
         raise ValueError("expected Qwen4-35B-A3B layout")
-    raw = json.loads((src.root / "config.json").read_text())["quantization_config"]
-    fmt = raw["config_groups"]["group_0"]["weights"]
-    if (raw["format"], fmt["num_bits"], fmt["group_size"], fmt["symmetric"]) != ("pack-quantized", 4, 32, True):
-        raise ValueError("expected symmetric grouped W4 packed in int32")
     if num_layers not in (4, cfg.num_hidden_layers):
         raise ValueError("select the four-layer slice or the complete backbone")
     complete = num_layers == cfg.num_hidden_layers

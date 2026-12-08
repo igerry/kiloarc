@@ -24,8 +24,9 @@ class NativeMoEPair:
         self.ops, self.layers = run.ops, run.mlp
         self.library = ctypes.CDLL(str(kernel.resolve()))
         self.route = signature(self.library.qwen4_route_with_shared_gate_pair, self.ops.route_with_gate)
-        self.gate = self.ops.bind(self.library.qwen4_gate_xmx_shared_down_pair, 8)
-        self.finish = self.ops.bind(self.library.qwen4_down_xmx_bf16, 8, count=True)
+        experts = next(iter(self.layers.values())).block.experts
+        self.gate = self.ops.bind(experts.kernel(self.library, "qwen4_gate_xmx_shared_down_pair"), 8)
+        self.finish = self.ops.bind(experts.kernel(self.library, "qwen4_down_xmx_bf16"), 8, count=True)
 
     def evaluate(self, index, x):
         if x.shape != (1, 2, 2048) or x.dtype != torch.bfloat16:
@@ -147,7 +148,7 @@ def compare_moe(run, seed, ids, following, hc_kernel, delta_kernel, moe_kernel):
         stack.enter_context(patch.object(run.ops, "route_with_gate", one_gate))
         for exp in run.mlp.values():
             expert = exp.block.experts
-            one_down = signature(pair.library.qwen4_gate_xmx_shared_down, expert.gate_shared_down)
+            one_down = signature(expert.kernel(pair.library, "qwen4_gate_xmx_shared_down"), expert.gate_shared_down)
             stack.enter_context(patch.object(expert, "gate_shared_down", one_down))
         b, b_out = capture(run.step, prepare_single)
     single = alternate(a, b, prepare_single)

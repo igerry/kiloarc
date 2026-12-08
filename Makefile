@@ -9,7 +9,7 @@ SOURCES = \
 	gpu/xe2/delta_prompt.cpp gpu/xe2/decode_pointwise.cpp gpu/xe2/packed_bf16.cpp \
 	gpu/xe2/block_xmx.cpp gpu/xe2/dense_w8.cpp gpu/xe2/w8_head.cpp \
 	gpu/xe2/qsa_decode.cpp gpu/xe2/qsa_index.cpp gpu/xe2/qsa_prefill.cpp \
-	gpu/xe2/kv_cache.cpp \
+	gpu/xe2/kv_cache.cpp gpu/xe2/expert_quant.cpp \
 	gpu/host/qwen4_input.cpp
 HEADERS = gpu/xe2/w8_group.hpp gpu/xe2/kv_format.hpp
 

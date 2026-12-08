@@ -660,23 +660,20 @@ class TextSession:
 
     def _finish_speculation(self, *, resume=False):
         self.mtp_seed = None
-        verified = self.speculation is not None and self.speculation.verified
         if self.speculation is not None:
             self.speculation.commit(self)
             self.mtp_verified,self.mtp_accepted = self.speculation.verified,self.speculation.accepted
             self.speculation = None
         if not resume:
             return
-        # Restore native dense AV when no paired step changed the continuation.
-        # With a committed pair, keep the weighting used by previous MTP
-        # versions so the remainder of that request preserves its greedy IDs.
-        if not verified:
-            self.use_dense_av = True
-            for attention in self.run.attention.values():
-                attention.use_dense_av = True
-                attention.compatible_av = False
-            self.graph = None
-            self.decode_revision += 1
+        # Continue with the attention weighting of ordinary decoding, so the rest of
+        # the request produces the same IDs as a request without --mtp.
+        self.use_dense_av = True
+        for attention in self.run.attention.values():
+            attention.use_dense_av = True
+            attention.compatible_av = False
+        self.graph = None
+        self.decode_revision += 1
 
     def _next(self, token, remaining, sampling, rng, worker):
         engine = self.engine

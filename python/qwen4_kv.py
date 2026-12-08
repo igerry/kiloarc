@@ -86,12 +86,21 @@ def bytes_per_position(name=None):
     return 2 * _WIDTH[name or _state.name]
 
 
+def _rows_packed(tensor):
+    # Strides of size-1 dimensions are arbitrary (one-token K/V from a transposed
+    # projection keeps a row stride of 512), so only real dimensions are checked.
+    return tensor.stride(-1) == 1 and (tensor.size(2) == 1 or tensor.stride(2) == tensor.size(-1))
+
+
 def _layout(tensor):
-    if tensor.dim() != 4 or tensor.size(0) != 1 or tensor.stride(-1) != 1 or tensor.stride(-2) != tensor.size(-1):
+    """Rows between heads, for a (1, heads, positions, width) tensor."""
+    if tensor.dim() != 4 or tensor.size(0) != 1 or not _rows_packed(tensor):
         raise ValueError("KV caches must be (1, heads, positions, width) with contiguous rows")
-    if tensor.size(1) > 1 and tensor.stride(1) % tensor.size(-1):
+    if tensor.size(1) == 1:
+        return tensor.size(2)
+    if tensor.stride(1) % tensor.size(-1) or tensor.stride(1) // tensor.size(-1) < tensor.size(2):
         raise ValueError("KV cache head stride must be whole rows")
-    return tensor.stride(1) // tensor.size(-1) if tensor.size(1) > 1 else tensor.size(2)
+    return tensor.stride(1) // tensor.size(-1)
 
 
 def _check(status, error):
@@ -103,7 +112,8 @@ def quantize(source, target=None):
     """Quantize BF16 K or V into ``target`` (rows of the active format), or a new tensor."""
     if source.size(-1) != DIM:
         raise ValueError("only BF16 K/V can be quantized")
-    source = source if source.stride(-1) == 1 and source.stride(-2) == DIM else source.contiguous()
+    if source.dim() != 4 or not _rows_packed(source) or source.stride(1) % DIM:
+        source = source.contiguous()
     if target is None:
         target = source.new_empty((*source.shape[:-1], width()))
     if target.shape[:-1] != source.shape[:-1] or not is_rows(target):
@@ -120,7 +130,7 @@ def dense(keys, values):
     """BF16 K and V for readers; quantized rows are expanded to new tensors."""
     if not is_rows(keys):
         return keys, values
-    if keys.shape != values.shape or keys.stride() != values.stride():
+    if keys.shape != values.shape or _layout(keys) != _layout(values):
         raise ValueError("quantized K and V must share one layout")
     out_keys = keys.new_empty((*keys.shape[:-1], DIM))
     out_values = torch.empty_like(out_keys)
