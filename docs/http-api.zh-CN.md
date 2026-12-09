@@ -32,14 +32,14 @@
 
 - 请求里没给的采样参数，取自权重的 `generation_config.json`，或服务启动时给的 `--temperature`、`--top-k`、`--top-p`、`--seed`。`temperature: 0` 为贪心生成。
 - 默认不思考，除非请求要求（`reasoning_effort`：`none`/`minimal` 不思考，`low`，`medium`/`high`，`xhigh`），或服务启动时加了 `--reasoning-effort`。思考内容在 Chat Completions 里放在 `reasoning_content`，在 Responses 里是一个 reasoning 条目，并计入 `usage.completion_tokens_details.reasoning_tokens`。
-- 请求没给 `max_tokens` 时，最多可以用完提示之后剩下的全部上下文（`--context`）。
+- 请求没给 `max_tokens` 时，最多可以用完提示词之后剩下的全部上下文（`--context`）。
 - 使用 `json_schema` 或 `strict` 工具时，输出在生成过程中就被约束为符合 schema。
 
 ## 扩展字段
 
 下面这些字段不在 OpenAI 接口里，标准客户端用 `extra_body` 传。
 
-- `session_id`（Chat Completions）：ID 相同的请求之间，把对话的缓存留在显存里，下一轮只需读入新增的 token。`usage.prompt_tokens_details.cached_tokens` 显示复用了多少。服务保留的会话数等于 `--max-num-seqs`，新会话到来时丢掉最久没用的那个。
+- `session_id`（Chat Completions）：ID 相同的请求之间，把对话的缓存留在显存里，下一轮只需预填充新增的 token。`usage.prompt_tokens_details.cached_tokens` 显示复用了多少。服务保留的会话数等于 `--max-num-seqs`，新会话到来时丢掉最久没用的那个。
 - `top_k`：采样筛选，和命令行相同。
 - `chat_template_kwargs: {"enable_thinking": true}`：等同于设置 `reasoning_effort`。
 - 每个响应都带一个 `kiloarc` 对象，给出每个回答的耗时：`prefill_s`、`decode_s`、`reused_tokens`、`batched_steps`，开了 `--mtp` 时还有 `mtp_verified` 和 `mtp_accepted`。
@@ -52,7 +52,7 @@
 
 | 状态码 | 情形 |
 |---|---|
-| 400 | 参数无效或不支持（`param` 指出是哪个）；提示加 `max_tokens` 超过 `--context`（错误码 `context_length_exceeded`） |
+| 400 | 参数无效或不支持（`param` 指出是哪个）；提示词加 `max_tokens` 超过 `--context`（错误码 `context_length_exceeded`） |
 | 401 | 缺少 API key 或 key 不对（错误码 `invalid_api_key`） |
 | 404 | 模型名不对（错误码 `model_not_found`）、路径不存在、已保存的 response 不存在 |
 | 413 | 请求体超过 64 MB |

@@ -20,9 +20,21 @@ KiloArc is an inference engine built for one job: running Qwen models on the Int
 | | KiloArc | llama.cpp (Vulkan), same weights |
 |---|---:|---:|
 | Generation speed | **137–140 token/s** | 55 token/s |
-| Prompt reading speed (512-token prompt) | **2,663 token/s** | 1,073 token/s |
+| Prefill speed (512-token prompt) | **2,663 token/s** | 1,073 token/s |
 
 It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, up to 1.6× faster generation of code, same output).
+
+## Multi-token prediction (`--mtp`)
+
+With `--mtp`, each step guesses a few tokens and checks them at once; the output is exactly the same as without it. Predictable text such as code gets much faster; when the guesses keep missing, MTP switches itself off and the speed stays about the same.
+
+| Generation speed, token/s | Off | `--mtp 1` | `--mtp 2` | `--mtp 3` (default) |
+|---|---:|---:|---:|---:|
+| Code | 135.8 | 178.2 | 198.9 | **222.0** |
+| English prose | 135.5 | 135.6 | 135.6 | 135.2 |
+| Chinese prose | 134.8 | 135.3 | 134.6 | 133.2 |
+
+The longer the prompt, the smaller the gain: after 4,096 prompt tokens, code goes from 98.0 to 127.9 token/s and English prose from 97.9 to 104.3; after 16,384, MTP switches itself off and is still 4–5% slower than without it. MTP pauses while several requests generate together. Measured with the official FP8 weights, 256 greedy tokens, median of the last four of five requests.
 
 ## Why it is faster
 
@@ -31,7 +43,7 @@ Both engines run the same weights and give the same answer on the reference test
 - **Written for one model and one card.** Every GPU kernel is shaped for this model's matrices and the B70's matrix units, and compiled ahead of time for the B70.
 - **Close to the memory bandwidth.** Each generated token reads about 3.4 GB of weights. The kernels keep the card's memory busy, and the experts read 16-bit activations directly, with no extra conversion step.
 - **One submission per token.** A generation step is about 670 small GPU kernels. They are recorded once as a GPU graph and replayed with a single submission, and related steps are fused into one kernel.
-- **Prompts in batches.** Prompt tokens that go to the same expert are computed together, with dedicated kernels for the recurrent layers.
+- **Batched prefill.** Prompt tokens that go to the same expert are computed together, with dedicated prefill kernels for the recurrent layers.
 
 ## Requirements
 
@@ -87,7 +99,7 @@ print(reply.choices[0].message.content)
 <summary><b>More options</b></summary>
 
 - `--context 131072`: the longest request in tokens, prompt plus answer (default 2,048). The startup log prints how many tokens fit in your GPU's memory, about 160,000 on a B70.
-- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 290,000 (fp8) or 500,000 (nvfp4) tokens then fit on a B70. Generation speed stays about the same; reading a long prompt takes up to 9% longer. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
+- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 290,000 (fp8) or 500,000 (nvfp4) tokens then fit on a B70. Generation speed stays about the same; prefill of a long prompt takes up to 9% longer. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
 - `--max-num-seqs 4`: how many HTTP requests run at once (default 8). Later requests wait in a queue. Each running request needs its own context memory.
 - `--api-key KEY`: require `Authorization: Bearer KEY` on every request.
 - `--reasoning-effort high`: think before answering by default. Requests can also set `reasoning_effort`; the thinking text is returned as `reasoning_content`.
@@ -120,7 +132,7 @@ Qwen's official BF16 release, [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Q
 
 - One GPU, and so far one model: Qwen4-35B-A3B, in the weights listed under [Supported weights](#supported-weights).
 - Tested on Intel's own Arc Pro B70. Partner B70 cards have the same GPU (device ID 0xE223) and memory, so the same build runs on them, but they have not been tested; their power limits differ (160–310 W), which can change the speed.
-- Long prompts take time to read: a 128K-token prompt is read at about 2,200 token/s (about 60 s). Generation slows from about 137 token/s on short prompts to about 84 token/s at 128K.
+- Long prompts take time to prefill: a 128K-token prompt is prefilled at about 2,200 token/s (about 60 s). Generation slows from about 137 token/s on short prompts to about 84 token/s at 128K.
 - No embeddings, audio or image generation endpoints.
 - The first request after the server starts, and the first request with a prompt length it has not seen before, take up to about 0.4 s longer.
 

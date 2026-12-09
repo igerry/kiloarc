@@ -16,10 +16,10 @@ Measured on a B70 with Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE:
 
 | | Short prompt | 128K-token prompt |
 |---|---:|---:|
-| Reading the prompt | 2,663 token/s (512 tokens) | about 2,200 token/s (about 60 s) |
+| Prefill | 2,663 token/s (512 tokens) | about 2,200 token/s (about 60 s) |
 | Generation | about 137 token/s | about 84 token/s |
 
-Within a chat, use `session_id` (HTTP) or `--interactive` (command line) so that each turn reads only its new tokens instead of the whole conversation again.
+Within a chat, use `session_id` (HTTP) or `--interactive` (command line) so that each turn prefills only its new tokens instead of the whole conversation again.
 
 ## Smaller attention cache
 
@@ -31,4 +31,4 @@ Within a chat, use `session_id` (HTTP) or `--interactive` (command line) so that
 | `fp8` | 8 bits, one scale per vector | about 290,000 tokens | average loss +0.4% |
 | `nvfp4` | 4 bits, one 8-bit scale per 16 values (Qwen4 was trained for this format) | about 500,000 tokens | average loss +0.6% |
 
-The loss figures are on thirty 1,024-token documents. Generation speed stays about the same; reading a long prompt takes up to 9% longer.
+The loss figures are on thirty 1,024-token documents. Generation speed stays about the same; prefill of a long prompt takes up to 9% longer.

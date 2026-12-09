@@ -39,7 +39,7 @@ Parameters the server cannot honour return an OpenAI-style error with code `unsu
 
 These fields are not in the OpenAI API; standard clients pass them with `extra_body`.
 
-- `session_id` (Chat Completions): keeps the conversation's cache on the GPU between requests with the same ID, so the next turn reads only its new tokens. `usage.prompt_tokens_details.cached_tokens` shows how many were reused. The server keeps as many sessions as `--max-num-seqs`; the least recently used one is dropped when a new one arrives.
+- `session_id` (Chat Completions): keeps the conversation's cache on the GPU between requests with the same ID, so the next turn prefills only its new tokens. `usage.prompt_tokens_details.cached_tokens` shows how many were reused. The server keeps as many sessions as `--max-num-seqs`; the least recently used one is dropped when a new one arrives.
 - `top_k`: sampling filter, as on the command line.
 - `chat_template_kwargs: {"enable_thinking": true}`: the same as setting `reasoning_effort`.
 - Every response carries a `kiloarc` object with timing per choice: `prefill_s`, `decode_s`, `reused_tokens`, `batched_steps` and, with `--mtp`, `mtp_verified` and `mtp_accepted`.
