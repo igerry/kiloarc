@@ -25,6 +25,74 @@ def fixed_rows_projection(project, x, *, rows=1024):
     return output[0] if len(output)==1 else torch.cat(output,dim=-2)
 
 
+# The native sparse prompt kernels (index and attention) take at most this many query rows.
+NATIVE_SPARSE_ROWS = 1024
+
+# Chunks of at least this many rows run the hyper connections with the fused row kernels. Shorter prompts keep
+# the module path, which batched prefill reproduces bit for bit.
+FUSED_HC_ROWS = 64
+
+
+class FusedHyperConnections:
+    """Layer and final-mixer forwards that use the fused hyper-connection kernels.
+
+    The combine of one block also normalizes the input of the next, as decoding does.
+    """
+
+    def __init__(self, model, ops):
+        self.model,self.ops = model,ops
+        self.carry = {}
+
+    def install(self, stack):
+        self.carry.clear()
+        for index,layer in enumerate(self.model.layers):
+            stack.enter_context(patch.object(layer,"forward",partial(self.layer,index)))
+        mixer = self.model.hyper_connection_mixer
+        stack.enter_context(patch.object(mixer,"forward",self.mixer))
+
+    def carried(self, x):
+        return self.carry["norm"] if self.carry.get("x") is x else None
+
+    def layer(self, index, hidden_states, position_embeddings, attention_mask=None, conv_mask=None, cache=None,
+              ple_input_ids=None, **kwargs):
+        layers,ops = self.model.layers,self.ops
+        layer = layers[index]
+        norm = None
+        if layer.ple is not None:
+            hidden_states = hidden_states + layer.ple(hidden_states,ple_input_ids,cache,conv_mask=conv_mask,**kwargs)
+        else:
+            norm = self.carried(hidden_states)
+        self.carry.clear()
+        inp,residual,inject = ops.mix(layer.attn_hyper_connection,hidden_states,norm)
+        if layer.layer_type == "linear_attention":
+            value = layer.linear_attn(inp,cache=cache,attention_mask=conv_mask,**kwargs)
+        else:
+            value,_ = layer.self_attn(inp,position_embeddings,attention_mask=attention_mask,cache=cache,**kwargs)
+        x,norm = ops.combine_norm(layer.mlp_hyper_connection,residual,value,inject)
+        inp,residual,inject = ops.mix(layer.mlp_hyper_connection,x,norm)
+        value = layer.mlp(inp)
+        following = layers[index+1] if index+1 < len(layers) else None
+        if following is not None and following.ple is not None:
+            return ops.residual(residual,value,inject)
+        block = self.model.hyper_connection_mixer if following is None else following.attn_hyper_connection
+        x,norm = ops.combine_norm(block,residual,value,inject)
+        self.carry.update(x=x,norm=norm)
+        return x
+
+    def mixer(self, hyper_input):
+        block,ops = self.model.hyper_connection_mixer,self.ops
+        norm = self.carried(hyper_input)
+        self.carry.clear()
+        tokens = hyper_input.size(1)
+        if norm is None:
+            norm = torch.empty_like(hyper_input)
+            ops.hc_norm(hyper_input,block.hc_norm.weight,norm,eps=block.hc_norm.eps,tokens=tokens)
+        low = F.silu(block.input_mix_weight_down(norm)*.25)
+        out = norm.new_empty((*norm.shape[:-1],2048))
+        ops.hc_combine(norm,block.input_mix_weight_up(low),out,tokens=tokens)
+        return out
+
+
 def pair_mix(forward, hidden):
     output = forward(hidden.expand(-1,2,-1).contiguous())
     if isinstance(output,tuple):
@@ -43,7 +111,7 @@ class ChunkPrefill:
     """Eager continuation inside the existing dense QSA budget."""
 
     def __init__(self, model, ops, capacity=None, *, cache=None, position=0, track_index=True,
-                 allow_sparse=False, fixed_kv=None, kv_slots=0, packed_kv=None):
+                 allow_sparse=False, fixed_kv=None, kv_slots=0, packed_kv=None, packed_slots=None):
         self.model = model
         self.ops = ops
         self.device = model.rotary_emb.inv_freq.device
@@ -85,8 +153,11 @@ class ChunkPrefill:
         limit = model.config.max_position_embeddings if allow_sparse else budget
         if not 1 <= self.capacity <= limit:
             raise ValueError(f"invalid continuation capacity {self.capacity}")
-        self.packed_slots = self.capacity if packed_kv is not None else kv_slots
+        # A packed workspace of this prefill alone covers only the prompt (packed_slots),
+        # not the K/V slots kept for decoding.
+        self.packed_slots = self.capacity if packed_kv is not None else (packed_slots or kv_slots)
         self.dense_budget = budget
+        self.fused_hc = FusedHyperConnections(model,ops)
 
     @cached_property
     def control_projections(self):
@@ -121,28 +192,23 @@ class ChunkPrefill:
             layer.keys,layer.values = keys,values
         if self.allow_sparse:
             from qwen4_sparse import prefill_index, sparse_projection
-            native_layout = (self.position >= 2048 and n <= 1024 and block.indexer.compress_ratio == 4
+            native_layout = (self.position >= 2048 and block.indexer.compress_ratio == 4
                              and block.indexer.token_budget == 2048)
+            if (native_layout and n > NATIVE_SPARSE_ROWS and getattr(self.ops,"prompt_index",None) is not None
+                    and getattr(self.ops,"sparse_prompt",None) is not None):
+                return self.sparse_pieces(block,q,gate,keys,values,hidden_states,position_embeddings,counts,cache)
+            native_layout = native_layout and n <= NATIVE_SPARSE_ROWS
             native = None
             if native_layout and getattr(self.ops,"prompt_index",None) is not None:
                 native = partial(self.ops.sparse_prompt_indices,prefix=self.position)
             indices = prefill_index(block.indexer, hidden_states, position_embeddings, counts, cache,
                                     choose=end > block.indexer.token_budget,native=native,prefix=self.position)
             if indices is None:
-                return dense_causal_attention(block,q,gate,keys,values,self.future[self.position:end,:end],ops=self.ops)
+                return dense_causal_attention(block,q,gate,keys,values,self.future[self.position:end,:end],ops=self.ops,
+                                              causal_offset=self.position)
             if native_layout and getattr(self.ops,"sparse_prompt",None) is not None:
-                packed = None
-                if self.packed_kv is not None:
-                    index = block.layer_idx
-                    workspace = self.packed_kv.get(index)
-                    if workspace is None:
-                        shape = ((2,(self.packed_slots+3)//4,16,64) if not qwen4_kv.is_rows(keys)
-                                 else (2,(self.packed_slots+3)//4,qwen4_kv.packed_width()))
-                        workspace = q.new_empty(shape),q.new_empty(shape),0
-                    packed_keys,packed_values,covered = workspace
-                    packed = packed_keys,packed_values,covered//4
-                    self.packed_kv[index] = packed_keys,packed_values,end
-                mixed = self.ops.sparse_prompt_attention(q,keys,values,gate,indices,block.scaling,packed=packed)
+                mixed = self.ops.sparse_prompt_attention(q,keys,values,gate,indices,block.scaling,
+                                                         packed=self.packed_workspace(block,q,keys,end))
                 return block.o_proj(mixed), None
             return sparse_projection(block,q,gate,keys,values,indices), None
         # Carry the true compressed keys, group-start RoPE and pending tail.
@@ -163,6 +229,40 @@ class ChunkPrefill:
         if n != self.capacity:
             q = F.pad(q,(0,0,self.position,self.capacity-end))
         return dense_causal_attention(block,q,gate,keys,values,self.future,slice(self.position,end))
+
+    def packed_workspace(self, block, q, keys, end):
+        """The layer's packed K/V workspace and its covered group count; covers up to ``end`` afterwards."""
+        if self.packed_kv is None:
+            return None
+        index = block.layer_idx
+        workspace = self.packed_kv.get(index)
+        if workspace is None:
+            shape = ((2,(self.packed_slots+3)//4,16,64) if not qwen4_kv.is_rows(keys)
+                     else (2,(self.packed_slots+3)//4,qwen4_kv.packed_width()))
+            workspace = q.new_empty(shape),q.new_empty(shape),0
+        packed_keys,packed_values,covered = workspace
+        self.packed_kv[index] = packed_keys,packed_values,end
+        return packed_keys,packed_values,covered//4
+
+    def sparse_pieces(self, block, q, gate, keys, values, hidden_states, position_embeddings, counts, cache):
+        """Index and attend a long sparse chunk in pieces the native kernels take, exactly as consecutive chunks of
+        that size would; the projections around it still see the whole chunk."""
+        from qwen4_sparse import prefill_index
+        n = hidden_states.size(1)
+        mixed = []
+        for offset in range(0,n,NATIVE_SPARSE_ROWS):
+            rows = min(NATIVE_SPARSE_ROWS,n-offset)
+            start,stop = self.position+offset,self.position+offset+rows
+            piece = slice(offset,offset+rows)
+            rope = tuple(t[:,piece] for t in position_embeddings)
+            native = partial(self.ops.sparse_prompt_indices,prefix=start)
+            indices = prefill_index(block.indexer,hidden_states[:,piece],rope,counts,cache,choose=True,
+                                    native=native,prefix=start)
+            context = keys[:,:,:stop],values[:,:,:stop]
+            mixed.append(self.ops.sparse_prompt_attention(
+                q[:,:,piece].contiguous(),*context,gate[:,piece],indices,block.scaling,
+                packed=self.packed_workspace(block,q,keys,stop)))
+        return block.o_proj(torch.cat(mixed,dim=1)), None
 
     def delta(self, block, snapshot, hidden_states, cache, attention_mask=None, **kwargs):
         rows = self.snapshot_rows if snapshot else None
@@ -244,6 +344,8 @@ class ChunkPrefill:
                         stack.enter_context(patch.object(mixer,"forward",partial(pair_mix,mixer.forward)))
                     for expert in self.experts:
                         stack.enter_context(patch.object(expert,"forward",partial(pair_experts,expert.forward)))
+                if not pair and n >= FUSED_HC_ROWS:
+                    self.fused_hc.install(stack)
                 for block in self.attention_blocks:
                     fn = partial(self.attention,block,local,counts,pair)
                     stack.enter_context(patch.object(block,"forward",fn))

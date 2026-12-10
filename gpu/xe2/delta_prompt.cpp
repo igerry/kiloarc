@@ -96,7 +96,9 @@ extern "C" int delta_rows_verify(sycl::queue *queue, const float *query, const f
 }
 
 // Prepare contiguous recurrence operands directly from four-tap convolution output.
-extern "C" int qwen4_prompt_delta_inputs(sycl::queue *q,const uint16_t *filtered,
+// Log selects the log decay g (for the chunked kernel) instead of exp(g).
+template<bool Log>
+static int prompt_delta_inputs(sycl::queue *q,const uint16_t *filtered,
         const bf16 *silu,const bf16 *alpha,const bf16 *beta_logits,const bf16 *a_log,
         const bf16 *dt_bias,float *query,float *key,bf16 *value,float *decay,bf16 *beta,
         size_t tokens,char *err,size_t bytes) {
@@ -118,7 +120,8 @@ extern "C" int qwen4_prompt_delta_inputs(sycl::queue *q,const uint16_t *filtered
                 const size_t i=t*32+h;
                 const float x=float(alpha[i])+float(dt_bias[h]);
                 const float sp=x>20.f ? x : sycl::log1p(sycl::exp(x));
-                decay[i]=sycl::exp(-sycl::exp(float(a_log[h]))*sp);
+                const float g=-sycl::exp(float(a_log[h]))*sp;
+                decay[i]=Log ? g : sycl::exp(g);
                 beta[i]=bf16(1.f/(1.f+sycl::exp(-float(beta_logits[i]))));
             }
         });
@@ -127,4 +130,20 @@ extern "C" int qwen4_prompt_delta_inputs(sycl::queue *q,const uint16_t *filtered
         std::snprintf(err,bytes,"%s",ex.what());
         return 1;
     }
+}
+
+extern "C" int qwen4_prompt_delta_inputs(sycl::queue *q,const uint16_t *filtered,
+        const bf16 *silu,const bf16 *alpha,const bf16 *beta_logits,const bf16 *a_log,
+        const bf16 *dt_bias,float *query,float *key,bf16 *value,float *decay,bf16 *beta,
+        size_t tokens,char *err,size_t bytes) {
+    return prompt_delta_inputs<false>(q,filtered,silu,alpha,beta_logits,a_log,dt_bias,query,key,value,
+                                      decay,beta,tokens,err,bytes);
+}
+
+extern "C" int qwen4_prompt_delta_inputs_log(sycl::queue *q,const uint16_t *filtered,
+        const bf16 *silu,const bf16 *alpha,const bf16 *beta_logits,const bf16 *a_log,
+        const bf16 *dt_bias,float *query,float *key,bf16 *value,float *logdecay,bf16 *beta,
+        size_t tokens,char *err,size_t bytes) {
+    return prompt_delta_inputs<true>(q,filtered,silu,alpha,beta_logits,a_log,dt_bias,query,key,value,
+                                     logdecay,beta,tokens,err,bytes);
 }

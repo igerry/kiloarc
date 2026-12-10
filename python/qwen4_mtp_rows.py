@@ -32,7 +32,7 @@ class RowsCache:
     """
 
     def __init__(self, prefix, position, capacity, group_size, rows, *, track_index=True, workspace=None,
-                 raw_slots=None):
+                 raw_slots=None, kv=None):
         self.position, self.capacity, self.group_size, self.rows = position, capacity, group_size, rows
         self.extra = rows - 1
         # Two groups when every row's raw key is written before pooling (dense); one group,
@@ -60,8 +60,19 @@ class RowsCache:
             return
         for i, layer in enumerate(prefix.cache.layers):
             if hasattr(layer, "compressed_states"):
-                self.keys[i] = layer.keys.new_zeros((1, 2, capacity, layer.keys.size(-1)))
-                self.values[i] = torch.zeros_like(self.keys[i])
+                if kv is not None:
+                    # The decoder's own K/V: verification writes each row past the committed
+                    # length and reads each row up to its own position, as the decoder does.
+                    keys, values = kv[i]
+                    shape = (1, 2, capacity, layer.keys.size(-1))
+                    if (keys.shape != shape or values.shape != shape or keys.dtype != layer.keys.dtype
+                            or values.dtype != layer.values.dtype
+                            or not keys.is_contiguous() or not values.is_contiguous()):
+                        raise ValueError("the decoder's K/V differ in layout from the verification cache")
+                    self.keys[i], self.values[i] = keys, values
+                else:
+                    self.keys[i] = layer.keys.new_zeros((1, 2, capacity, layer.keys.size(-1)))
+                    self.values[i] = torch.zeros_like(self.keys[i])
                 if track_index:
                     tail = layer.compression_tails["indexer"]
                     self.raw[i] = tail.new_zeros((1, self.raw_slots, tail.size(-1)))
@@ -81,8 +92,11 @@ class RowsCache:
         for i, layer in enumerate(cache.layers):
             if i in self.keys:
                 for name in ("keys", "values"):
-                    dst = getattr(self, name)[i]
-                    qwen4_kv.copy_(dst[:, :, :length], getattr(layer, name))
+                    dst, src = getattr(self, name)[i], getattr(layer, name)
+                    if src.data_ptr() == dst.data_ptr():
+                        # Shared with the decoder: the committed rows are already in place.
+                        continue
+                    qwen4_kv.copy_(dst[:, :, :length], src)
                     dst[:, :, length:].zero_()
                 if self.track_index:
                     self.raw[i].zero_()
@@ -216,7 +230,12 @@ class NativeRowsDelta:
 class TargetRowsGraph:
     """Verify R = K+1 positions of a retained request."""
 
-    def __init__(self, prefix, head, history, run, rows, *, track_index=True, workspace=None, graph_pool=None):
+    # Attention for all rows in one submission per stage, sparse and dense tier (row arithmetic unchanged).
+    batch_sparse = True
+    batch_dense = True
+
+    def __init__(self, prefix, head, history, run, rows, *, track_index=True, workspace=None, graph_pool=None,
+                 kv=None):
         if rows not in SUFFIX:
             raise ValueError("verification takes two to four rows")
         self.rows = rows
@@ -274,7 +293,7 @@ class TargetRowsGraph:
             self.inputs = StagedInputs(self.model, ple, rows, data, mapped)
             self.cache = RowsCache(prefix, self.position, self.capacity, self.group_size, rows,
                                    track_index=track_index, workspace=workspace,
-                                   raw_slots=self.group_size if self.native_index else None)
+                                   raw_slots=self.group_size if self.native_index else None, kv=kv)
             self.saved_tails = {}
             self.winners = self.slots.new_zeros(rows)
             self.uniforms = torch.zeros(rows, dtype=torch.float32, device=device)
@@ -400,10 +419,21 @@ class TargetRowsGraph:
             cache.pooled[i].index_copy_(1, group, pooled)
         q, gate = self.ops.attention_inputs(block, hidden_states, self.rope, positions, *kv,
                                            decode.decode_q, decode.decode_qkv)
+        if self._batched_dense():
+            # Each row's K/V is written above; each row reads up to its own position,
+            # with the arithmetic of single-step decoding, in one submission per stage.
+            value = self.ops.dense_attention_rows(q, *kv, gate, positions, future.size(1), block.scaling)
+            return decode.decode_o(value)
         rows = [decode.attend(q[:, :, j:j + 1], gate[:, j:j + 1], positions[j:j + 1], future[j], *kv,
                               dense_av=False, compatible=False)
                 for j in range(self.rows)]
         return decode.decode_o(torch.cat(rows, dim=1))
+
+    def _batched_dense(self):
+        # The rows take the path single-step decoding takes (invariant attention) only.
+        return (self.batch_dense and 2 <= self.rows <= 4 and getattr(self.ops, "dense_rows_ready", False)
+                and getattr(self.ops, "invariant_qsa", None) is not None
+                and getattr(self.ops, "sigmoid_lut", None) is not None)
 
     def _update_index(self, block, positions, hidden_states, cache):
         """Update the compressed index row by row as single-step decoding does; returns each
@@ -426,10 +456,25 @@ class TargetRowsGraph:
         q, gate = self.ops.attention_inputs(block, hidden_states, self.rope, positions, *kv,
                                            decode.decode_q, decode.decode_qkv)
         queries = self._update_index(block, positions, hidden_states, cache)
+        if self._batched_sparse(block, queries, pools):
+            # Every row's index is updated first; each row selects only the groups its
+            # own causal length completes, so one submission per stage serves all rows.
+            value = self.ops.sparse_attention_rows(q, *kv, gate, positions, torch.cat(queries, dim=1),
+                                                   pools, self.capacity, block.scaling)
+            return decode.decode_o(value)
         rows = [sparse_decode_values(self.ops, block, q[:, :, j:j + 1], gate[:, j:j + 1], *kv, queries[j],
                                      pools, positions[j:j + 1], self.capacity)
                 for j in range(self.rows)]
         return decode.decode_o(torch.cat(rows, dim=1))
+
+    def _batched_sparse(self, block, queries, pools):
+        indexer = block.indexer
+        return (self.batch_sparse and getattr(self.ops, "native_qsa", None) is not None
+                and getattr(self.ops, "sparse_rows_ready", False) and 2 <= self.rows <= 4
+                and self.capacity > indexer.token_budget and indexer.compress_ratio == 4
+                and indexer.token_budget == 2048
+                and all(query.shape == (1, 1, 4, 128) and query.dtype == torch.bfloat16 for query in queries)
+                and pools.dtype == torch.bfloat16)
 
     def _restore_tails(self, positions, accepted):
         written = (positions.remainder(self.group_size)[:, None] == self.group_offsets[None, :])
@@ -577,8 +622,11 @@ class TargetRowsGraph:
                 self._restore_tails(self.offsets + start, kept)
             prefix_groups = prefix_tokens // self.group_size
             for i, attention in run.attention.items():
-                attention.keys[:, :, prefix_tokens:length].copy_(self.cache.keys[i][:, :, prefix_tokens:length])
-                attention.values[:, :, prefix_tokens:length].copy_(self.cache.values[i][:, :, prefix_tokens:length])
+                if attention.keys.data_ptr() != self.cache.keys[i].data_ptr():
+                    attention.keys[:, :, prefix_tokens:length].copy_(self.cache.keys[i][:, :, prefix_tokens:length])
+                if attention.values.data_ptr() != self.cache.values[i].data_ptr():
+                    attention.values[:, :, prefix_tokens:length].copy_(
+                        self.cache.values[i][:, :, prefix_tokens:length])
                 if hasattr(attention, "pools"):
                     groups = length // self.group_size
                     attention.pools[:, prefix_groups:groups].copy_(self.cache.pooled[i][:, prefix_groups:groups])

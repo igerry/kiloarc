@@ -51,46 +51,61 @@ void pack(sycl::queue &queue, const bf16 *keys, const bf16 *values, bf16 *packed
     });
 }
 
+// One work-item scores four consecutive 16-key tiles of one (row, KV head) and loads each column's eight query
+// rows once for the four (14% faster than one tile on the B70); every tile's dpas sequence is unchanged.
 void dot(sycl::queue &queue, const bf16 *query, const bf16 *packed_keys, const int64_t *indices,
          bf16 *scores, size_t rows, size_t groups, float scale) {
-    queue.parallel_for(sycl::range<1>(rows*kv_heads*tiles),[=](sycl::id<1> index) SYCL_ESIMD_KERNEL {
-        const unsigned job=index[0], tile=job%tiles, kv=(job/tiles)%kv_heads, row=job/(tiles*kv_heads);
-        const unsigned offset=tile*width;
+    constexpr unsigned T=4, blocks=(tiles+T-1)/T;
+    queue.parallel_for(sycl::range<1>(rows*kv_heads*blocks),[=](sycl::id<1> index) SYCL_ESIMD_KERNEL {
+        const unsigned job=index[0], block=job%blocks, kv=(job/blocks)%kv_heads, row=job/(blocks*kv_heads);
         const int64_t *selected=indices+row*slots;
-        int physical[width/group];
+        int physical[T][width/group];
         #pragma unroll
-        for (unsigned k=0;k<width/group;++k) {
-            const unsigned pick=offset+k*group;
-            int64_t position=pick<slots ? selected[pick] : -1;
-            physical[k]=position>=0 ? position/group : -1;
-        }
-        es::simd<float,width*per_kv> accum=0.f;
-        for (unsigned column=0;column<channels;++column) {
-            es::simd<bf16,width*width> key_tile=bf16(0.f);
+        for (unsigned t=0;t<T;++t) {
             #pragma unroll
             for (unsigned k=0;k<width/group;++k) {
-                if (physical[k]>=0) {
-                    const auto *src=packed_keys+((kv*groups+physical[k])*channels+column)*group_values;
-                    auto part=es::block_load<bf16,group_values>(src);
-                    key_tile.template bit_cast_view<uint32_t,width/2,width>()
-                        .template select<width/2,1,group,1>(0,k*group)=
-                        part.template bit_cast_view<uint32_t,width/2,group>();
-                }
+                const unsigned pick=(block*T+t)*width+k*group;
+                int64_t position=pick<slots ? selected[pick] : -1;
+                physical[t][k]=position>=0 ? position/group : -1;
             }
+        }
+        es::simd<float,T*width*per_kv> accum=0.f;
+        for (unsigned column=0;column<channels;++column) {
             es::simd<bf16,width*per_kv> queries;
             #pragma unroll
             for (unsigned h=0;h<per_kv;++h) {
                 const auto *src=query+((kv*per_kv+h)*rows+row)*dim+column*width;
                 queries.template select<width,1>(h*width)=es::block_load<bf16,width>(src);
             }
-            accum=es::xmx::dpas<8,per_kv,float>(accum,key_tile,queries);
+            #pragma unroll
+            for (unsigned t=0;t<T;++t) {
+                es::simd<bf16,width*width> key_tile=bf16(0.f);
+                #pragma unroll
+                for (unsigned k=0;k<width/group;++k) {
+                    if (physical[t][k]>=0) {
+                        const auto *src=packed_keys+((kv*groups+physical[t][k])*channels+column)*group_values;
+                        auto part=es::block_load<bf16,group_values>(src);
+                        key_tile.template bit_cast_view<uint32_t,width/2,width>()
+                            .template select<width/2,1,group,1>(0,k*group)=
+                            part.template bit_cast_view<uint32_t,width/2,group>();
+                    }
+                }
+                es::simd<float,width*per_kv> acc=accum.template select<width*per_kv,1>(t*width*per_kv);
+                accum.template select<width*per_kv,1>(t*width*per_kv)=
+                    es::xmx::dpas<8,per_kv,float>(acc,key_tile,queries);
+            }
         }
         #pragma unroll
-        for (unsigned h=0;h<per_kv;++h) {
-            es::simd<bf16,width> raw=accum.template select<width,1>(h*width);
-            es::simd<float,width> rounded=raw;
-            es::simd<bf16,width> scaled=rounded*scale;
-            es::block_store(scores+(row*heads+kv*per_kv+h)*pitch+offset,scaled);
+        for (unsigned t=0;t<T;++t) {
+            const unsigned tile=block*T+t;
+            if (!(tile<tiles)) continue;
+            #pragma unroll
+            for (unsigned h=0;h<per_kv;++h) {
+                es::simd<bf16,width> raw=accum.template select<width,1>((t*per_kv+h)*width);
+                es::simd<float,width> rounded=raw;
+                es::simd<bf16,width> scaled=rounded*scale;
+                es::block_store(scores+(row*heads+kv*per_kv+h)*pitch+tile*width,scaled);
+            }
         }
     });
 }
@@ -122,54 +137,81 @@ void normalize(sycl::queue &queue, bf16 *scores, size_t context, size_t rows) {
     });
 }
 
+// Aggregation: a work-group of 16 parts handles four value columns of one (row, KV head); each part loads a tile's
+// group numbers and attention weights once for the four columns (2.8 times faster than one column per work-group on
+// the B70). The sum over parts is spread over all parts: part p adds slice p of every partial in part order, the
+// order of a serial sum, then gates its slice.
+constexpr unsigned agg_parts=16, agg_columns=4, agg_accumulator=width*per_kv;
+constexpr unsigned agg_blocks=channels/agg_columns, agg_slice=agg_columns*agg_accumulator/agg_parts;
+
+inline void aggregate_finish(es::simd<float,agg_columns*agg_accumulator> sum, unsigned part, unsigned block,
+                             unsigned row, unsigned kv, const uint16_t *gate, const uint16_t *sigmoid, bf16 *out) {
+    #pragma unroll
+    for (unsigned c=0;c<agg_columns;++c)
+        es::slm_block_store<float,agg_accumulator>((part*agg_columns+c)*agg_accumulator*sizeof(float),
+                                                   sum.template select<agg_accumulator,1>(c*agg_accumulator));
+    es::barrier();
+    es::simd<float,agg_slice> total=es::slm_block_load<float,agg_slice>(part*agg_slice*sizeof(float));
+    for (unsigned j=1;j<agg_parts;++j)
+        total+=es::slm_block_load<float,agg_slice>((j*agg_columns*agg_accumulator+part*agg_slice)*sizeof(float));
+    #pragma unroll
+    for (unsigned s=0;s<agg_slice/width;++s) {
+        const unsigned flat=part*agg_slice+s*width, c=flat/agg_accumulator, h=(flat%agg_accumulator)/width;
+        const unsigned channel=(block*agg_columns+c)*width;
+        const unsigned head=row*heads+kv*per_kv+h;
+        auto code=es::block_load<uint16_t,width>(gate+head*2*dim+channel);
+        es::simd<uint32_t,width> offsets=code;
+        auto bits=es::gather<uint16_t,width>(sigmoid,offsets*2);
+        es::simd<float,width> gating=bits.template bit_cast_view<bf16>().read();
+        es::simd<bf16,width> value=total.template select<width,1>(s*width);
+        es::simd<float,width> rounded=value;
+        es::simd<bf16,width> result=rounded*gating;
+        es::block_store(out+head*dim+channel,result);
+    }
+}
+
 void aggregate(sycl::queue &queue, const bf16 *packed_values, const int64_t *indices,
                const uint16_t *gate, const uint16_t *sigmoid, const bf16 *weights, bf16 *out,
                size_t context, size_t rows, size_t groups) {
-    constexpr unsigned parts=16, accumulator=width*per_kv;
-    queue.parallel_for(sycl::nd_range<1>(rows*kv_heads*channels*parts,parts),
+    constexpr unsigned parts=agg_parts, C=agg_columns, accumulator=agg_accumulator, blocks=agg_blocks;
+    queue.parallel_for(sycl::nd_range<1>(rows*kv_heads*blocks*parts,parts),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-            es::slm_init<parts*accumulator*sizeof(float)>();
+            es::slm_init<parts*C*accumulator*sizeof(float)>();
             const unsigned job=it.get_group_linear_id(), part=it.get_local_linear_id();
-            const unsigned column=job%channels, kv=(job/channels)%kv_heads, row=job/(channels*kv_heads);
-            const unsigned channel=column*width;
+            const unsigned block=job%blocks, kv=(job/blocks)%kv_heads, row=job/(blocks*kv_heads);
             const unsigned length=selected_count(context,rows,row);
             const int64_t *selected=indices+row*slots;
             const bf16 *prob=weights+(row*heads+kv*per_kv)*pitch;
-            es::simd<float,accumulator> sum=0.f;
+            es::simd<float,C*accumulator> sum=0.f;
             for (unsigned tile=part*width;tile<length;tile+=parts*width) {
-                es::simd<bf16,width*width> value_tile=bf16(0.f);
                 es::simd<bf16,accumulator> attention;
-                #pragma unroll
-                for (unsigned k=0;k<width/group;++k) {
-                    const unsigned pick=tile+k*group;
-                    if (pick<length) {
-                        const unsigned physical=selected[pick]/group;
-                        const auto *src=packed_values+((kv*groups+physical)*channels+column)*group_values;
-                        value_tile.template select<group_values,1>(k*group_values)=
-                            es::block_load<bf16,group_values>(src);
-                    }
-                }
                 #pragma unroll
                 for (unsigned h=0;h<per_kv;++h)
                     attention.template select<width,1>(h*width)=es::block_load<bf16,width>(prob+h*pitch+tile);
-                sum=es::xmx::dpas<8,per_kv,float>(sum,value_tile,attention);
+                unsigned physical[width/group];
+                #pragma unroll
+                for (unsigned k=0;k<width/group;++k) {
+                    const unsigned pick=tile+k*group;
+                    physical[k]=pick<length ? unsigned(selected[pick]/group) : ~0u;
+                }
+                #pragma unroll
+                for (unsigned c=0;c<C;++c) {
+                    const unsigned column=block*C+c;
+                    es::simd<bf16,width*width> value_tile=bf16(0.f);
+                    #pragma unroll
+                    for (unsigned k=0;k<width/group;++k) {
+                        if (physical[k]!=~0u) {
+                            const auto *src=packed_values+((kv*groups+physical[k])*channels+column)*group_values;
+                            value_tile.template select<group_values,1>(k*group_values)=
+                                es::block_load<bf16,group_values>(src);
+                        }
+                    }
+                    es::simd<float,accumulator> acc=sum.template select<accumulator,1>(c*accumulator);
+                    sum.template select<accumulator,1>(c*accumulator)=
+                        es::xmx::dpas<8,per_kv,float>(acc,value_tile,attention);
+                }
             }
-            es::slm_block_store<float,accumulator>(part*accumulator*sizeof(float),sum);
-            es::barrier();
-            if (part) return;
-            for (unsigned j=1;j<parts;++j) sum+=es::slm_block_load<float,accumulator>(j*accumulator*sizeof(float));
-            #pragma unroll
-            for (unsigned h=0;h<per_kv;++h) {
-                const unsigned head=row*heads+kv*per_kv+h;
-                auto code=es::block_load<uint16_t,width>(gate+head*2*dim+channel);
-                es::simd<uint32_t,width> offsets=code;
-                auto bits=es::gather<uint16_t,width>(sigmoid,offsets*2);
-                es::simd<float,width> gating=bits.template bit_cast_view<bf16>().read();
-                es::simd<bf16,width> value=sum.template select<width,1>(h*width);
-                es::simd<float,width> rounded=value;
-                es::simd<bf16,width> result=rounded*gating;
-                es::block_store(out+head*dim+channel,result);
-            }
+            aggregate_finish(sum,part,block,row,kv,gate,sigmoid,out);
         });
 }
 // Quantized cache rows (kv_format.hpp). The packed workspace keeps the BF16
@@ -379,53 +421,48 @@ template<int Format>
 void aggregate_rows(sycl::queue &queue, const uint8_t *packed_values, const int64_t *indices,
                     const uint16_t *gate, const uint16_t *sigmoid, const bf16 *weights, bf16 *out,
                     size_t context, size_t rows, size_t groups) {
-    constexpr unsigned parts=16, accumulator=width*per_kv, group_bytes=packed_group_bytes(Format);
-    queue.parallel_for(sycl::nd_range<1>(rows*kv_heads*channels*parts,parts),
+    constexpr unsigned parts=agg_parts, C=agg_columns, accumulator=agg_accumulator, blocks=agg_blocks;
+    constexpr unsigned group_bytes=packed_group_bytes(Format);
+    queue.parallel_for(sycl::nd_range<1>(rows*kv_heads*blocks*parts,parts),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-            es::slm_init<parts*accumulator*sizeof(float)>();
+            es::slm_init<parts*C*accumulator*sizeof(float)>();
             const unsigned job=it.get_group_linear_id(), part=it.get_local_linear_id();
-            const unsigned column=job%channels, kv_head=(job/channels)%kv_heads, row=job/(channels*kv_heads);
-            const unsigned channel=column*width;
+            const unsigned block=job%blocks, kv_head=(job/blocks)%kv_heads, row=job/(blocks*kv_heads);
             const unsigned length=selected_count(context,rows,row);
             const int64_t *selected=indices+row*slots;
             const bf16 *prob=weights+(row*heads+kv_head*per_kv)*pitch;
-            es::simd<float,accumulator> sum=0.f;
+            es::simd<float,C*accumulator> sum=0.f;
             for (unsigned tile=part*width;tile<length;tile+=parts*width) {
-                es::simd<bf16,width*width> value_tile=bf16(0.f);
                 es::simd<bf16,accumulator> attention;
-                #pragma unroll
-                for (unsigned k=0;k<width/group;++k) {
-                    const unsigned pick=tile+k*group;
-                    if (pick<length) {
-                        const unsigned physical=selected[pick]/group;
-                        const uint8_t *base=packed_values+size_t(kv_head*groups+physical)*group_bytes;
-                        es::simd<float,group_values> values=tile_codes<Format>(base,column);
-                        values*=value_pattern(tile_scales<Format>(base,column));
-                        es::simd<bf16,group_values> part=values;
-                        value_tile.template select<group_values,1>(k*group_values)=part;
-                    }
-                }
                 #pragma unroll
                 for (unsigned h=0;h<per_kv;++h)
                     attention.template select<width,1>(h*width)=es::block_load<bf16,width>(prob+h*pitch+tile);
-                sum=es::xmx::dpas<8,per_kv,float>(sum,value_tile,attention);
+                unsigned physical[width/group];
+                #pragma unroll
+                for (unsigned k=0;k<width/group;++k) {
+                    const unsigned pick=tile+k*group;
+                    physical[k]=pick<length ? unsigned(selected[pick]/group) : ~0u;
+                }
+                #pragma unroll
+                for (unsigned c=0;c<C;++c) {
+                    const unsigned column=block*C+c;
+                    es::simd<bf16,width*width> value_tile=bf16(0.f);
+                    #pragma unroll
+                    for (unsigned k=0;k<width/group;++k) {
+                        if (physical[k]!=~0u) {
+                            const uint8_t *base=packed_values+size_t(kv_head*groups+physical[k])*group_bytes;
+                            es::simd<float,group_values> values=tile_codes<Format>(base,column);
+                            values*=value_pattern(tile_scales<Format>(base,column));
+                            es::simd<bf16,group_values> part_tile=values;
+                            value_tile.template select<group_values,1>(k*group_values)=part_tile;
+                        }
+                    }
+                    es::simd<float,accumulator> acc=sum.template select<accumulator,1>(c*accumulator);
+                    sum.template select<accumulator,1>(c*accumulator)=
+                        es::xmx::dpas<8,per_kv,float>(acc,value_tile,attention);
+                }
             }
-            es::slm_block_store<float,accumulator>(part*accumulator*sizeof(float),sum);
-            es::barrier();
-            if (part) return;
-            for (unsigned j=1;j<parts;++j) sum+=es::slm_block_load<float,accumulator>(j*accumulator*sizeof(float));
-            #pragma unroll
-            for (unsigned h=0;h<per_kv;++h) {
-                const unsigned head=row*heads+kv_head*per_kv+h;
-                auto code=es::block_load<uint16_t,width>(gate+head*2*dim+channel);
-                es::simd<uint32_t,width> offsets=code;
-                auto bits=es::gather<uint16_t,width>(sigmoid,offsets*2);
-                es::simd<float,width> gating=bits.template bit_cast_view<bf16>().read();
-                es::simd<bf16,width> value=sum.template select<width,1>(h*width);
-                es::simd<float,width> rounded=value;
-                es::simd<bf16,width> result=rounded*gating;
-                es::block_store(out+head*dim+channel,result);
-            }
+            aggregate_finish(sum,part,block,row,kv_head,gate,sigmoid,out);
         });
 }
 } // namespace
@@ -498,4 +535,48 @@ extern "C" int qwen4_sparse_prompt_attention(sycl::queue *queue, const bf16 *que
         size_t context, size_t rows, float scale, char *error, size_t bytes) {
     return qwen4_sparse_prompt_attention_strided(queue,query,keys,values,indices,gate,sigmoid,
             packed_keys,packed_values,scores,out,context,rows,context,scale,error,bytes);
+}
+
+// Dense prompt attention weights in place, from BF16 dot products [16 heads][rows][keys]: scale with BF16
+// rounding, causal mask (row r sees keys 0..offset+r), FP32 softmax, BF16 weights and zeros past the mask.
+// This is the reference sequence of scale, masked_fill and softmax(dtype=float32) in one pass.
+extern "C" int qwen4_prompt_causal_softmax(sycl::queue *queue, bf16 *scores, size_t rows, size_t keys,
+        size_t offset, float scale, char *error, size_t bytes) {
+    constexpr unsigned lanes=256, per_lane=8;
+    try {
+        if (!rows || keys>lanes*per_lane || offset+rows!=keys)
+            throw std::invalid_argument("causal softmax needs rows ending at the last of at most 2048 keys");
+        queue->parallel_for(sycl::nd_range<1>(heads*rows*lanes,lanes),[=](sycl::nd_item<1> it) {
+            const size_t job=it.get_group_linear_id();
+            const unsigned lane=it.get_local_linear_id();
+            const unsigned length=offset+job%rows+1;
+            bf16 *p=scores+job*keys;
+            float x[per_lane];
+            float local=-std::numeric_limits<float>::infinity();
+            #pragma unroll
+            for (unsigned j=0;j<per_lane;++j) {
+                const unsigned i=j*lanes+lane;
+                x[j]=i<length ? float(bf16(float(p[i])*scale)) : -std::numeric_limits<float>::infinity();
+                local=sycl::max(local,x[j]);
+            }
+            const float largest=sycl::reduce_over_group(it.get_group(),local,sycl::maximum<float>());
+            local=0.f;
+            #pragma unroll
+            for (unsigned j=0;j<per_lane;++j) {
+                const unsigned i=j*lanes+lane;
+                x[j]=i<length ? sycl::exp(x[j]-largest) : 0.f;
+                local+=x[j];
+            }
+            const float total=sycl::reduce_over_group(it.get_group(),local,sycl::plus<float>());
+            #pragma unroll
+            for (unsigned j=0;j<per_lane;++j) {
+                const unsigned i=j*lanes+lane;
+                if (i<keys) p[i]=bf16(x[j]/total);
+            }
+        });
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(error,bytes,"%s",ex.what());
+        return 1;
+    }
 }

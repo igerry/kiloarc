@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 import ctypes as c
 import sys
 from types import SimpleNamespace
+import weakref
 
 import torch
 
@@ -12,6 +13,9 @@ from qwen4_mtp_graph import make_speed_pair
 
 
 class SpeculativeDecoder:
+    # Above the dense budget, verify on the decoder's own K/V (no copy at the request's capacity).
+    share_decoder_kv = True
+
     def __init__(self,engine,kernel,drafts=1):
         if not 1<=drafts<=3:
             raise ValueError("MTP proposes one to three draft tokens")
@@ -21,9 +25,13 @@ class SpeculativeDecoder:
         self.warm_targets, self.warm_drafts, self.warm_rounds, self.warm_rows = {}, {}, {}, {}
         self.graphs = OrderedDict()
         self.rows_graphs, self.rows_refused = OrderedDict(), set()
+        # Above the dense budget the verification graph reads and writes the K/V of the
+        # request's own decoder instead of a copy at its capacity. The graph keeps that
+        # storage; a later long request decodes in it (and reuses the graph) once every
+        # session and decoder that used it is gone.
+        self.bound_rows, self.kv_owners = None, ()
         self.drafts = OrderedDict()
         self.mapped_embeddings = None
-        self.draft_window = 256 if getattr(engine.ops,"native_weighted_pair",None) is not None else 0
 
     def _prefix(self, capacity, cache, history):
         engine = self.engine
@@ -43,13 +51,14 @@ class SpeculativeDecoder:
                                fuse_final=fuse_residuals and hasattr(ops.library, "qwen4_hc_final_batch"),
                                workspace=workspace, graph_pool=graph_pool, screen=screen)
 
-    def _rows_target(self, seed, history, rows=None, *, workspace=None, graph_pool=None):
+    def _rows_target(self, seed, history, rows=None, *, workspace=None, graph_pool=None, kv=None):
         """The verification graph of several rows, or None where it is not supported."""
         rows = rows or self.draft_count+1
         from qwen4_mtp_rows import TargetRowsGraph
         try:
             return TargetRowsGraph(seed, self.engine.head, history, self.engine.shared, rows,
-                                   track_index=self.engine.sparse, workspace=workspace, graph_pool=graph_pool)
+                                   track_index=self.engine.sparse, workspace=workspace, graph_pool=graph_pool,
+                                   kv=kv)
         except ValueError as error:
             if not self.refused:
                 print(f"MTP: one draft per step at {seed.capacity} slots ({error})", file=sys.stderr, flush=True)
@@ -94,13 +103,14 @@ class SpeculativeDecoder:
 
 
     def draft_prefill(self, ids, capacity):
-        if self.engine.ops.prepare_draft_kv is None or len(ids)>2048:
+        if self.engine.ops.prepare_draft_kv is None:
             return None
         return DraftPrefill(self.predictor, ids, min(capacity, len(ids)),
-                            sparse=capacity>self.predictor.layer.self_attn.indexer.token_budget)
+                            sparse=capacity>self.predictor.layer.self_attn.indexer.token_budget,
+                            first=self.engine.dense_budget, chunk=self.engine.sparse_chunk)
 
     def request(self, run, cache, history, residual, first, *, prefilled=None, sampling=None, rng=None,
-                small_sampler=None, rope_delta=0):
+                small_sampler=None, rope_delta=0, owner=None):
         """The speculative state of one request, or None when MTP cannot serve it."""
         capacity = run.positions.numel()
         sampled = sampling is not None and not sampling.greedy
@@ -108,7 +118,7 @@ class SpeculativeDecoder:
         if self.draft_count>1 or sampled or rope_delta:
             # Sampled requests and requests with images verify on the multi-row graph,
             # also with one draft.
-            rows = self._rows_for(capacity, cache, history, self.draft_count+1)
+            rows = self._rows_for(capacity, cache, history, self.draft_count+1, run=run, owner=owner)
             if rows is not None:
                 rows.set_rope_delta(rope_delta)
         if rows is not None:
@@ -135,10 +145,74 @@ class SpeculativeDecoder:
                                    lambda target, draft, hidden, **kw: SpeculativeRequest(
                                        target, draft, history, hidden, first, **kw))
 
-    def _rows_for(self, capacity, cache, history, count):
+    def _decoder_kv(self, run):
+        """The decoder's K/V per attention layer and their capacity, when verification can share them."""
+        attention = getattr(run, "attention", None)
+        if not attention or not self.engine.sparse:
+            return None, 0
+        kv = {i: (layer.keys, layer.values) for i, layer in attention.items()}
+        sizes = {keys.size(2) for keys, _ in kv.values()} | {values.size(2) for _, values in kv.values()}
+        if len(sizes) != 1:
+            return None, 0
+        return kv, sizes.pop()
+
+    def _bound(self, run, capacity, count):
+        """The verification graph bound to this decoder's K/V, or None."""
+        rows = self.bound_rows
+        if rows is None or run is None or capacity<=self.engine.dense_budget or count!=self.draft_count+1:
+            return None
+        kv, slots = self._decoder_kv(run)
+        if kv is None or slots!=rows.capacity or any(
+                rows.cache.keys.get(i) is None or rows.cache.keys[i].data_ptr()!=keys.data_ptr()
+                or rows.cache.values[i].data_ptr()!=values.data_ptr() for i, (keys, values) in kv.items()):
+            return None
+        return rows
+
+    def hold_decoder_kv(self, *owners):
+        """Keep the bound K/V from being claimed while any of ``owners`` is alive."""
+        refs = []
+        for owner in owners:
+            if owner is not None:
+                try:
+                    refs.append(weakref.ref(owner))
+                except TypeError:
+                    # An owner that cannot be watched keeps the storage for good.
+                    refs.append(lambda owner=owner: owner)
+        self.kv_owners = tuple(refs) + tuple(r for r in self.kv_owners if r() is not None)
+
+    def claim_decoder_kv(self, session, slots):
+        """The bound graph's K/V for the decoder of a new long request, whose prefill then
+        writes the prompt into them: only when no session or decoder that used them is
+        alive and the storage has ``slots`` positions. None otherwise."""
+        rows = self.bound_rows
+        if (not self.share_decoder_kv or rows is None or rows.capacity!=slots
+                or any(owner() is not None for owner in self.kv_owners)):
+            return None
+        self.kv_owners = ()
+        self.hold_decoder_kv(session)
+        return {i: (keys, rows.cache.values[i]) for i, keys in rows.cache.keys.items()}
+
+    def _rows_for(self, capacity, cache, history, count, *, run=None, owner=None):
         """A verification graph of ``count`` rows at this capacity, reset to the history."""
         if len(history)+count>capacity:
             return None
+        if (self.share_decoder_kv and run is not None and capacity>self.engine.dense_budget
+                and count==self.draft_count+1):
+            kv, slots = self._decoder_kv(run)
+            if kv is not None and slots>=capacity and (slots, count) not in self.rows_refused:
+                rows = self._bound(run, capacity, count)
+                if rows is not None:
+                    self.hold_decoder_kv(run, owner)
+                    rows.reset_cache(cache, len(history), wait=False)
+                    return rows
+                self.bound_rows, self.kv_owners = None, ()
+                rows = self._rows_target(self._prefix(slots, cache, history), history, count, kv=kv)
+                if rows is None:
+                    self.rows_refused.add((slots, count))
+                    return None
+                self.bound_rows = rows
+                self.hold_decoder_kv(run, owner)
+                return rows
         key = capacity, count
         rows = self.warm_rows.get(capacity) if count==self.draft_count+1 else None
         rows = rows or self.rows_graphs.get(key)
@@ -179,7 +253,7 @@ class SpeculativeDecoder:
         if multi:
             count = self.draft_count+1
             target = self.warm_rows.get(capacity) if length+count<=capacity else None
-            target = target or self.rows_graphs.get((capacity, count))
+            target = target or self._bound(run, capacity, count) or self.rows_graphs.get((capacity, count))
             if target is None or length+count>capacity:
                 return None
             target.set_rope_delta(rope_delta)
@@ -214,13 +288,8 @@ class SpeculativeDecoder:
         return request
 
     def _draft_request(self, target, capacity, history, residual, first, prefilled, make):
-        base = 0
+        # The draft attends to the whole context, as the target does.
         draft_capacity = capacity
-        room = capacity-len(history)
-        if (self.draft_window and len(history)>self.engine.dense_budget
-                and self.draft_window+room<=self.engine.dense_budget):
-            base = len(history)-1-self.draft_window
-            draft_capacity = ((self.draft_window+room+63)//64)*64
         draft = self.warm_drafts.get(draft_capacity)
         if draft is None:
             if draft_capacity not in self.drafts:
@@ -229,7 +298,7 @@ class SpeculativeDecoder:
                 self.drafts[draft_capacity] = DraftGraph(self.predictor,draft_capacity,self.engine.screen_head)
             self.drafts.move_to_end(draft_capacity)
             draft = self.drafts[draft_capacity]
-        draft.set_position_base(base)
+        draft.set_position_base(0)
         if prefilled is not None:
             draft.reset(prefilled)
             return make(target,draft,residual,fused=self.warm_rounds.get(capacity))
@@ -243,10 +312,9 @@ class SpeculativeDecoder:
                     retained.append(residual[:,begin:end],history[begin+1:end+1],sparse=True,cache_only=True)
                     begin = end
             else:
-                retained.append(residual[:,base:-1],history[base+1:],position_delta=base,
-                                cache_only=True,seed_index=False)
+                retained.append(residual[:,:-1],history[1:],cache_only=True,seed_index=False)
         draft.reset(retained)
-        return make(target,draft,residual[:,-1:],bounded=bool(base))
+        return make(target,draft,residual[:,-1:])
 
 
 class MappedDraftEmbeddings:
@@ -329,11 +397,21 @@ class SpeculativeRound:
 class DraftPrefill:
     """Project the draft prefix on the model stream as target residuals arrive."""
 
-    def __init__(self, predictor, ids, capacity, *, sparse):
+    def __init__(self, predictor, ids, capacity, *, sparse, first=2048, chunk=512):
         self.ids, self.sparse = ids, sparse
+        self.first, self.chunk = first, chunk
         keys = torch.empty((1, 2, capacity, 256), device=predictor.device, dtype=torch.bfloat16)
         self.seed = predictor.session(storage=(keys, torch.empty_like(keys)))
         self.offset, self.last = 0, None
+
+    def _boundary(self, begin):
+        """End of the draft piece starting at ``begin``: the dense budget first, then sparse
+        chunks, as a draft prefix built after prefill is cut."""
+        if not self.sparse:
+            return len(self.ids)
+        if begin < self.first:
+            return self.first
+        return begin + self.chunk - (begin - self.first) % self.chunk
 
     def capture(self, _module, inputs):
         rows = inputs[0]
@@ -341,10 +419,15 @@ class DraftPrefill:
         if end > len(self.ids):
             raise RuntimeError("draft prefill received extra target positions")
         right = min(end, len(self.ids)-1)
-        if right > self.offset:
-            following = self.ids[self.offset+1:right+1]
-            self.seed.append(rows[:, :len(following)], following, sparse=self.sparse,
+        begin = self.offset
+        while begin < right:
+            # Prefill chunks need not match the draft's pieces: cut at the same positions
+            # whatever the target's chunking, so the draft cache does not depend on it.
+            stop = min(right, self._boundary(begin))
+            following = self.ids[begin+1:stop+1]
+            self.seed.append(rows[:, begin-self.offset:stop-self.offset], following, sparse=self.sparse,
                              cache_only=True, seed_index=self.sparse)
+            begin = stop
         if end == len(self.ids):
             self.last = rows[:, -1:].clone()
         self.offset = end
@@ -356,25 +439,14 @@ class DraftPrefill:
 
 
 class SpeculativeRequest:
-    def __init__(self,target,draft,history,hidden,first,*,bounded=False,fused=None):
+    def __init__(self,target,draft,history,hidden,first,*,fused=None):
         self.target,self.draft = target,draft
-        self.bounded = bounded
         self.fused, self.proposal = fused, None
         self.history = history.copy()
         self.prefix_tokens = len(history)
         self.hidden,self.following = hidden,[first]
         self.recent = deque(maxlen=8)
         self.verified = self.accepted = 0
-
-    @property
-    def low_acceptance(self):
-        # Around 0.57 acceptance is the measured dense-path break-even.
-        if len(self.recent)==8:
-            return sum(self.recent)<5
-        if self.bounded and len(self.recent)>=2:
-            # The paired long step needs roughly one acceptance per two steps.
-            return not any(self.recent) or (len(self.recent)>=3 and sum(self.recent)<=1)
-        return len(self.recent)>=4 and not any(self.recent)
 
     def step(self, current, remaining=None):
         proposal = self.proposal
@@ -415,9 +487,6 @@ def _overshoot(history, length):
 
 class ChainRequest:
     """Verify a chain of drafts per step; the accepted prefix and the target's next token commit."""
-    # Mean accepted drafts per step below which a step costs more than the single steps
-    # it replaces: about 0.48 (one draft), 0.92 (two) and 1.21 (three) on the B70, with a margin.
-    BREAK_EVEN = {1: 0.625, 2: 1.0, 3: 1.3}
 
     def __init__(self, target, draft, history, hidden, first, drafts, *, sampling=None, rng=None,
                  small_sampler=None):
@@ -431,12 +500,6 @@ class ChainRequest:
         # without MTP. Numbers drawn for rejected rows serve the following positions.
         self.sampling, self.rng, self.small_sampler = sampling, rng, small_sampler
         self.uniforms = deque()
-
-    @property
-    def low_acceptance(self):
-        if len(self.recent)==8:
-            return sum(self.recent) < self.BREAK_EVEN[self.drafts]*8
-        return len(self.recent)>=4 and not any(self.recent)
 
     def step(self, current, remaining=None):
         proposals = self.draft.chain(self.hidden, self.following, self.drafts)

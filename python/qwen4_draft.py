@@ -156,6 +156,16 @@ class NativeDraftDecode:
         normalized, residual, inject = mix(self.attn_hc, x)
         query, gate = ops.attention_inputs(attn, normalized, graph.rope, positions, graph.keys, graph.values,
                                           qkv=self.qkv)
+        if graph.sparse:
+            # Every row extends the compressed index, as target decoding does; only the
+            # last row selects keys and attends, since only it produces a proposal.
+            index_query = None
+            for j in range(rows):
+                index_query = ops.update_sparse_index(attn.indexer, normalized[:, j:j+1], graph.rope,
+                                                      positions[j:j+1], graph.tail, graph.pools)
+            value = ops.sparse_attention(query[:, :, -1:], graph.keys, graph.values, gate[:, -1:], positions[-1:],
+                                         index_query, graph.pools, graph.capacity, attn.scaling)
+            return self.finish(self.out(value), residual[:, -1:], inject[:, -1:], multi=multi)
         # Both positions contribute K/V. Only the last position produces a
         # proposal, so the preceding position need not run the rest of the layer.
         if chosen is None:
@@ -274,6 +284,12 @@ class DraftGraph:
         self.position = self.slots.new_empty(1)
         self.rope = predictor.rotary(self.keys,self.slots.view(1,1,-1))
         self.rope_base = 0
+        ops = predictor.ops
+        # Native sparse drafting: the target's single-row index update and live selection.
+        self.native_sparse = (self.sparse and getattr(ops, "index_update", None) is not None
+                              and getattr(ops, "live_index", None) is not None
+                              and getattr(ops, "live_gather", None) is not None
+                              and indexer.compress_ratio == 4 and indexer.token_budget == 2048)
         if self.sparse:
             ratio, width = indexer.compress_ratio, indexer.index_head_dim
             self.pools = self.keys.new_zeros((1,(capacity+ratio-1)//ratio,width))
@@ -324,7 +340,7 @@ class DraftGraph:
         p = self.predictor
         rows = embeddings.size(1)
         positions = self.position+self.slots[:rows]
-        if not self.sparse and p.decode is not None:
+        if p.decode is not None and (not self.sparse or self.native_sparse):
             output, multi = p.decode(hidden,embeddings,positions,self,multi=True)
             token = self.screen(output) if self.screen is not None else project_head(output,p.head).argmax(-1)
             return token, multi

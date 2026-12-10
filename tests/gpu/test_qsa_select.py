@@ -1,12 +1,12 @@
-"""The QSA group selector against a stable top-k, below and above the 8,192-group switch
-to the memory-resident variant."""
+"""The QSA group selector against a stable top-k, below and above the 4,096-group switch to
+the wide work-group and the 8,192-group switch to the memory-resident variant."""
 import ctypes
 
 import pytest
 import torch
 
 
-@pytest.mark.parametrize("groups", [600, 4096, 8192, 8193, 12000, 32768, 65536, 131072])
+@pytest.mark.parametrize("groups", [600, 4096, 4097, 8192, 8193, 12000, 32768, 65536, 131072])
 @pytest.mark.parametrize("trial", [0, 1, 2])
 def test_selected_groups(xpu, groups, trial):
     select = xpu.qwen4_qsa_radix

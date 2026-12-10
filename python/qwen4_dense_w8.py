@@ -36,6 +36,15 @@ def dispatch_rows(rows):
     return rows if _request_rows is None else _request_rows
 
 
+# Long prompts: a BF16 matmul on the dequantized weight is several times faster than the W8 kernels once there are
+# enough rows (measured on the B70: 512 rows for every shape, 256 rows for weights of 16M entries and more; from 256
+# rows for every shape a 406-token prompt is 8% slower).
+# Its rounding depends on the row count, so batched prefill never takes it.
+BF16_MATMUL_ROWS = 512
+BF16_MATMUL_LARGE_ROWS = 256
+BF16_MATMUL_LARGE = 1 << 24
+
+
 def quantize_groups(values, search=False):
     maximum = values.abs().amax(-1)
     scale = (maximum / 127).bfloat16()
@@ -86,6 +95,11 @@ class W8Linear(nn.Module):
             for projection in (parallel, serial):
                 projection.argtypes, projection.restype = fn.argtypes, fn.restype
             fn.packed_prompt = (pack, parallel, serial)
+            if hasattr(library, "qwen4_w8_dequant_g32"):
+                dequant = library.qwen4_w8_dequant_g32
+                dequant.argtypes = [c.c_void_p]*4 + [c.c_size_t]*2 + [c.c_char_p,c.c_size_t]
+                dequant.restype = c.c_int
+                fn.dequant = dequant
         return fn
 
     def __init__(self, data, scales, rows, cols, launch, output_dtype=torch.bfloat16):
@@ -136,6 +150,13 @@ class W8Linear(nn.Module):
             raise ValueError("row slice must preserve complete XMX tiles")
         return W8Linear(self.data[start:end],self.scales[start:end],end-start,self.in_features,self.launch)
 
+    def bf16_matmul(self, tokens):
+        if (_request_rows is not None or self.output_dtype != torch.bfloat16 or not hasattr(self.launch, "dequant")
+                or self.out_features % 16 or self.scales.size(1) * 32 != self.in_features):
+            return False
+        return tokens >= BF16_MATMUL_ROWS or (tokens >= BF16_MATMUL_LARGE_ROWS
+                                              and self.out_features * self.in_features >= BF16_MATMUL_LARGE)
+
     def forward(self, x):
         if x.size(-1)!=self.in_features or x.dtype!=torch.bfloat16:
             raise ValueError("W8A16 requires BF16 activation vectors")
@@ -146,6 +167,12 @@ class W8Linear(nn.Module):
             queue = torch.xpu.current_stream(x.device).sycl_queue
             launch = self.launch
             tokens = vec.numel() // self.in_features
+            if self.bf16_matmul(tokens):
+                weight = x.new_empty((self.out_features,self.in_features))
+                if launch.dequant(queue,self.data.data_ptr(),self.scales.data_ptr(),weight.data_ptr(),
+                                  self.out_features,self.in_features,err,len(err)):
+                    raise RuntimeError(err.value.decode())
+                return nn.functional.linear(vec,weight)
             if dispatch_rows(tokens) >= 64 and self.in_features % 256 == 0 and hasattr(launch, "packed_prompt"):
                 # A separate layout pass pays off for wide outputs. The narrow HC
                 # down projection benefits from parallel group reduction on long prompts.

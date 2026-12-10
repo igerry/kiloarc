@@ -9,6 +9,9 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
     causal_conv1d_fn, causal_conv1d_forward, l2norm,
 )
 
+# Smallest prompt piece for the chunked DeltaNet recurrence (0 turns it off).
+CHUNK_ROWS = 64
+
 
 def initial_delta_chunk(q, k, v, decay, beta, future):
     """One short chunk starting with zero recurrent state."""
@@ -33,6 +36,7 @@ class DecodeDelta(nn.Module):
         super().__init__()
         self.original, self.launch, self.ops = block, launch, ops
         self.prompt_rows = prompt_rows
+        self.chunk_rows = CHUNK_ROWS
         self.prompt_min = 64
         self.long_prompt_calls = 0
         projections = (block.in_proj_qkv, block.in_proj_z, block.in_proj_a, block.in_proj_b)
@@ -188,16 +192,26 @@ class DecodeDelta(nn.Module):
         out = out.to(z.dtype, memory_format=torch.contiguous_format)
         return block.out_proj(block.norm(out.reshape(-1, 128), z.reshape(-1, 128)).reshape_as(z))
 
-    def project_prompt(self, x):
+    @property
+    def strided_prompt(self):
+        """Whether prompt_features can read qkv and z in place in the merged projection output."""
+        ops = self.ops
+        return (self.merge_long_prompt and getattr(ops,"prompt_conv_strided",None) is not None
+                and getattr(ops,"prompt_conv_resume_strided",None) is not None
+                and getattr(ops,"prompt_delta_norm_strided",None) is not None)
+
+    def project_prompt(self, x, strided=False):
         block = self.original
         if self.merge_long_prompt:
             qkv, z, alpha, beta_logits = self.packed_in(x).split(self.widths,dim=-1)
+            if strided:
+                return qkv,z,alpha,beta_logits
             return qkv.contiguous(),z.contiguous(),alpha,beta_logits
         return (block.in_proj_qkv(x).contiguous(),block.in_proj_z(x),
                 block.in_proj_a(x),block.in_proj_b(x))
 
     def long_prompt(self, x, cache, *, resume_rows=None, snapshot_rows=None, snapshot_state=None):
-        features = self.prompt_features(self.project_prompt(x),cache,resume_rows=resume_rows,
+        features = self.prompt_features(self.project_prompt(x,strided=self.strided_prompt),cache,resume_rows=resume_rows,
                                         snapshot_rows=snapshot_rows,snapshot_state=snapshot_state)
         return self.original.out_proj(features)
 
@@ -218,9 +232,18 @@ class DecodeDelta(nn.Module):
                     and snapshot_rows is None and snapshot_state is None
                     and history.is_contiguous() and initial.is_contiguous()
                     and not cache.is_recording_past(block.layer_idx))
+        # qkv and z are either contiguous or, from project_prompt(strided=True), columns of one wider row.
+        stride = qkv.stride(1)
+        if (qkv.stride(2) != 1 or z.stride(2) != 1 or z.stride(1) != stride
+                or (stride != 8192 and getattr(self.ops,"prompt_conv_strided",None) is None)):
+            qkv, z = qkv.contiguous(), z.contiguous()
+            stride = 8192
         if in_place:
-            filtered = torch.empty_like(qkv)
-            resume_conv(qkv,history,block.conv1d.weight,filtered,tokens=n)
+            filtered = qkv.new_empty(qkv.shape)
+            if stride == 8192:
+                resume_conv(qkv,history,block.conv1d.weight,filtered,tokens=n)
+            else:
+                self.ops.prompt_conv_resume_strided(qkv,history,block.conv1d.weight,filtered,tokens=n,stride=stride)
             history.copy_(qkv[:, -4:, :].transpose(1,2))
             cache.layers[block.layer_idx].cumulative_length_linear.add_(n)
         else:
@@ -229,8 +252,12 @@ class DecodeDelta(nn.Module):
             conv = cache.get_conv_state(block.layer_idx)
             # Preserve the speculative journal while producing the final four taps.
             state = conv.contiguous() if snapshot_rows is None else qkv.new_empty((1,8192,4))
-            filtered = torch.empty_like(conv_input)
-            self.ops.prompt_conv(conv_input,state,block.conv1d.weight,filtered,tokens=conv_input.size(1))
+            filtered = conv_input.new_empty(conv_input.shape)
+            if conv_input.stride(1) == 8192:
+                self.ops.prompt_conv(conv_input,state,block.conv1d.weight,filtered,tokens=conv_input.size(1))
+            else:
+                self.ops.prompt_conv_strided(conv_input,state,block.conv1d.weight,filtered,
+                                             tokens=conv_input.size(1),stride=conv_input.stride(1))
             if initial is not None:
                 filtered = filtered[:, -n:, :].contiguous()
             if snapshot_rows is None and state is not conv:
@@ -242,14 +269,19 @@ class DecodeDelta(nn.Module):
             length.copy_(valid.reshape_as(length))
         fused = (hasattr(self.ops,'prompt_delta_inputs') and hasattr(self.ops,'silu_lut')
                  and block.norm.activation == 'sigmoid')
+        # Pieces of at least chunk_rows use the chunked recurrence; shorter ones (and batched prefill,
+        # 17 to 63 rows) keep the token-serial kernel.
+        chunked = (fused and self.chunk_rows and n >= self.chunk_rows and valid is None
+                   and snapshot_rows is None and getattr(self.ops,'delta_chunks',None) is not None)
         if fused:
             q = filtered.new_empty((n,16,128),dtype=torch.float32)
             k = torch.empty_like(q)
             v = filtered.new_empty((n,32,128))
             decay = q.new_empty((n,32))
             beta = filtered.new_empty((n,32))
-            self.ops.prompt_delta_inputs(filtered,self.ops.silu_lut,alpha.contiguous(),beta_logits.contiguous(),
-                                         block.A_log,block.dt_bias,q,k,v,decay,beta,tokens=n)
+            inputs = self.ops.prompt_delta_inputs_log if chunked else self.ops.prompt_delta_inputs
+            inputs(filtered,self.ops.silu_lut,alpha.contiguous(),beta_logits.contiguous(),
+                   block.A_log,block.dt_bias,q,k,v,decay,beta,tokens=n)
         else:
             beta = beta_logits.sigmoid()
             decay = (-block.A_log.float().exp() * F.softplus(alpha.float() + block.dt_bias)).exp()
@@ -265,7 +297,9 @@ class DecodeDelta(nn.Module):
                     if snapshot_state is None else snapshot_state[1])
         operands = (q.contiguous(), k.contiguous(), v.contiguous(), decay.contiguous(),
                     beta.contiguous(), out, last)
-        if snapshot_rows is not None:
+        if chunked:
+            self.ops.delta_chunks(*operands,None if initial is None else initial.contiguous())
+        elif snapshot_rows is not None:
             first = torch.empty_like(last) if snapshot_state is None else snapshot_state[0]
             snapshot_rows(*operands,initial.contiguous(),first,tokens=n)
             if snapshot_state is None:
@@ -284,7 +318,11 @@ class DecodeDelta(nn.Module):
         self.long_prompt_calls += 1
         if fused:
             norm = torch.empty_like(out)
-            self.ops.prompt_delta_norm(out,z,block.norm.weight,norm,eps=block.norm.variance_epsilon,tokens=n)
+            if stride == 8192:
+                self.ops.prompt_delta_norm(out,z,block.norm.weight,norm,eps=block.norm.variance_epsilon,tokens=n)
+            else:
+                self.ops.prompt_delta_norm_strided(out,z,block.norm.weight,norm,eps=block.norm.variance_epsilon,
+                                                   tokens=n,stride=stride)
             return norm
         return block.norm(out.reshape(-1,128), z.reshape(-1,128)).reshape_as(z)
 

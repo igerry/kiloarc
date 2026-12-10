@@ -689,3 +689,35 @@ extern "C" int qwen4_packed_x_serial_groups(sycl::queue *q, const int8_t *w, con
         return 1;
     }
 }
+
+// A tiled group-32 W8 weight (W8Linear.pack: per 16-row tile and 32-column group, bytes [k][j][row][e] for column
+// k*16+j*2+e) as row-major BF16, bf16(float(code)*float(scale)). Long prompts multiply by it with a BF16 matmul.
+extern "C" int qwen4_w8_dequant_g32(sycl::queue *q, const int8_t *w, const bf16 *s, bf16 *out,
+        size_t rows, size_t cols, char *error, size_t bytes) {
+    if (!rows || rows%16 || !cols || cols%32) return 1;
+    try {
+        const size_t groups=cols/32;
+        q->parallel_for(sycl::range<1>(rows/16*groups),[=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+            const size_t block=id[0], tile=block/groups, g=block%groups;
+            es::simd<int16_t,512> codes=es::block_load<int8_t,512>(w+block*512);
+            es::simd<float,16> scale=es::block_load<bf16,16>(s+block*16);
+            #pragma unroll
+            for (unsigned r=0; r<16; ++r) {
+                es::simd<int16_t,32> row;
+                #pragma unroll
+                for (unsigned k=0; k<2; ++k) {
+                    row.select<8,2>(k*16)=codes.select<8,32>(k*256+r*2);
+                    row.select<8,2>(k*16+1)=codes.select<8,32>(k*256+r*2+1);
+                }
+                es::simd<float,32> values=row;
+                values*=float(scale[r]);
+                es::simd<bf16,32> rounded=values;
+                es::block_store(out+(tile*16+r)*cols+g*32,rounded);
+            }
+        });
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(error,bytes,"%s",ex.what());
+        return 1;
+    }
+}

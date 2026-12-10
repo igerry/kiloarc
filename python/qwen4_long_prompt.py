@@ -11,12 +11,24 @@ import qwen4_kv
 from qwen4_static import StagedInputs, project_head
 
 
-def dense_causal_values(block, q, gate, keys, values, future, active_queries=None, *, ops=None):
+# Smallest prompt piece whose dense attention weights come from the fused causal softmax.
+CAUSAL_SOFTMAX_ROWS = 64
+
+
+def dense_causal_values(block, q, gate, keys, values, future, active_queries=None, *, ops=None,
+                        causal_offset=None):
+    """causal_offset: the callers whose mask is the plain causal one (query row r sees keys up to
+    causal_offset + r, the last row the last key) pass the position of their first row."""
     keys, values = qwen4_kv.dense(keys, values)
     n = gate.size(1)
     scores = q @ keys.repeat_interleave(block.num_key_value_groups, 1).transpose(-1, -2)
-    scores = (scores * block.scaling).masked_fill(future, float("-inf"))
-    weights = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype)
+    if (causal_offset is not None and active_queries is None and n >= CAUSAL_SOFTMAX_ROWS
+            and getattr(ops,"prompt_softmax",None) is not None and scores.is_contiguous()
+            and scores.shape[:2] == (1,16) and causal_offset+n == scores.size(-1) <= 2048):
+        weights = ops.causal_softmax(scores,causal_offset,block.scaling)
+    else:
+        scores = (scores * block.scaling).masked_fill(future, float("-inf"))
+        weights = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype)
     if (active_queries is None and 17<=n<=64 and n==values.size(2)
             and getattr(ops,"prompt_dense_av",None) is not None):
         mixed = ops.dense_prompt_values(weights,values,gate)
@@ -29,8 +41,8 @@ def dense_causal_values(block, q, gate, keys, values, future, active_queries=Non
     return out
 
 
-def dense_causal_attention(block,q,gate,keys,values,future,active_queries=None,*,ops=None):
-    mixed = dense_causal_values(block,q,gate,keys,values,future,active_queries,ops=ops)
+def dense_causal_attention(block,q,gate,keys,values,future,active_queries=None,*,ops=None,causal_offset=None):
+    mixed = dense_causal_values(block,q,gate,keys,values,future,active_queries,ops=ops,causal_offset=causal_offset)
     return block.o_proj(mixed),None
 
 
@@ -52,7 +64,7 @@ class LongPrompt:
         q, gate = self.run.ops.attention_inputs(block, hidden_states, position_embeddings,
                                                 self.positions, keys, values)
         cache.update(keys, values, block.layer_idx)
-        return dense_causal_attention(block,q,gate,keys,values,self.future,ops=self.run.ops)
+        return dense_causal_attention(block,q,gate,keys,values,self.future,ops=self.run.ops,causal_offset=0)
 
     def backbone(self, ids=None, *, inputs_embeds=None, position_ids=None):
         run = self.run

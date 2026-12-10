@@ -65,9 +65,13 @@ template<int F=int4>
 ESIMD_INLINE es::simd<bf16,256> unpack(const uint8_t *src) {
     es::simd<uint32_t,128> codes = es::block_load<uint8_t,128>(src);
     if constexpr (!Format<F>::e2m1) {
-        es::simd<uint32_t,128> aligned = ((codes << 12) & 0xf000u) | ((codes << 24) & 0xf0000000u);
-        es::simd<int16_t,256> signed_values = aligned.bit_cast_view<int16_t>();
-        es::simd<float,256> exact = signed_values >> 12;
+        // (code ^ 8) in the low mantissa bits of 128.0 is 136 + code exactly; subtract 136.
+        es::simd<uint16_t,256> nibbles;
+        nibbles.select<128,2>(0) = codes & 0xfu;
+        nibbles.select<128,2>(1) = codes >> 4;
+        es::simd<uint16_t,256> bits = (nibbles ^ 8u) | 0x4300u;
+        es::simd<float,256> exact = bits.bit_cast_view<bf16>().read();
+        exact -= 136.f;
         return exact;
     } else {
         // Magnitudes 0..7 of E2M1 are 0, .5, 1, 1.5, 2, 3, 4, 6; twice that is
@@ -352,133 +356,164 @@ static void counted_route_tiles(sycl::queue &q, const int64_t *ids, int32_t *map
     });
 }
 
-template<bool Gate, unsigned Batch=batch_rows, bool Packed=false, bool Serial=false, int F=int4>
+// Cols adjacent 16-output tiles per work-item share each activation load. Every output keeps the same K partition,
+// group order and FP32 scaling whatever Cols is.
+template<unsigned N>
+ESIMD_INLINE void slm_store_pieces(unsigned offset, es::simd<float,N> value) {
+    #pragma unroll
+    for (unsigned i=0; i<N; i+=128)
+        es::slm_block_store<float,128>(offset+i*sizeof(float),value.template select<128,1>(i));
+}
+
+template<unsigned N>
+ESIMD_INLINE es::simd<float,N> slm_load_pieces(unsigned offset) {
+    es::simd<float,N> value;
+    #pragma unroll
+    for (unsigned i=0; i<N; i+=128)
+        value.template select<128,1>(i)=es::slm_block_load<float,128>(offset+i*sizeof(float));
+    return value;
+}
+
+template<bool Gate, unsigned Batch=batch_rows, bool Packed=false, bool Serial=false, int F=int4, unsigned Cols=1>
 static void grouped_projection(sycl::queue &q, const int32_t *map, const bf16 *x,
                                const uint8_t *packets, bf16 *activated, float *down, unsigned max_tiles) {
     constexpr unsigned width=16, lanes=Batch*width, in=Gate?2048:512, out=Gate?512:2048;
     static_assert(!Serial || (Packed && !Gate));
+    static_assert(lanes % 128 == 0 && (out/width) % Cols == 0);
     constexpr unsigned parts=Serial?1:(Gate?8:4), groups=in/32, stride=Gate?Format<F>::gate:Format<F>::down;
-    constexpr unsigned part_bytes=lanes*sizeof(float)*(Gate?2:1);
-    q.parallel_for(sycl::nd_range<1>(size_t(max_tiles)*(out/width)*parts,parts),
+    constexpr unsigned tiles=out/width, jobs=tiles/Cols, span=Cols*lanes;
+    constexpr unsigned part_bytes=span*sizeof(float)*(Gate?2:1);
+    q.parallel_for(sycl::nd_range<1>(size_t(max_tiles)*jobs*parts,parts),
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         if constexpr (!Serial) es::slm_init<parts*part_bytes>();
         const unsigned job=it.get_group_linear_id(), part=it.get_local_linear_id();
-        const int32_t *entry=map+(job/(out/width))*(Batch+1);
+        const unsigned route=job/jobs, first=job%jobs*Cols;
+        const int32_t *entry=map+route*(Batch+1);
         const int expert=entry[0];
         if (expert < 0) return;
-        const unsigned tile=job%(out/width);
-        const size_t base=(size_t(expert)*(out/width)+tile)*groups;
-        es::simd<float,lanes> sum=0, up=0;
+        es::simd<float,span> sum=0, up=0;
         for (unsigned g=part; g<groups; g+=parts) {
-            const uint8_t *p=packets+(base+g)*stride;
-            auto w0 = unpack<F>(p), w1 = unpack<F>(p+128);
-            es::simd<bf16,256> u0,u1;
-            constexpr unsigned scales=Gate?512:256, step=Format<F>::step;
-            es::simd<float,width> scale=load_scales<F>(p+scales), scale1;
-            es::simd<float,width> us, us1;
-            if constexpr (Format<F>::halves == 2) scale1=load_scales<F>(p+scales+step);
-            if constexpr (Gate) {
-                u0=unpack<F>(p+256); u1=unpack<F>(p+384);
-                us=load_scales<F>(p+scales+Format<F>::scales);
-                if constexpr (Format<F>::halves == 2) us1=load_scales<F>(p+scales+Format<F>::scales+step);
+            es::simd<bf16,Batch*width> a,b;
+            if constexpr (Packed && !Gate) {
+                static_assert(Batch == 8);
+                const size_t offset = (size_t(route)*in + g*32)*Batch;
+                a=es::block_load<bf16,8*width>(x+offset);
+                b=es::block_load<bf16,8*width>(x+offset+8*width);
+            } else {
+                #pragma unroll
+                for (unsigned m=0; m<Batch; ++m) {
+                    const int index=entry[1+m];
+                    const unsigned slot=index<0 ? entry[1] : index;
+                    const bf16 *v=x+size_t(Gate?slot/8:slot)*in+g*32;
+                    a.template select<width,1>(m*width)=es::block_load<bf16,width>(v);
+                    b.template select<width,1>(m*width)=es::block_load<bf16,width>(v+width);
+                }
             }
             #pragma unroll
-            for (unsigned start=0; start<Batch; start+=8) {
-                es::simd<bf16,8*width> a,b;
-                if constexpr (Packed && !Gate) {
-                    static_assert(Batch == 8);
-                    const size_t offset = (size_t(job/(out/width))*in + g*32)*Batch;
-                    a=es::block_load<bf16,8*width>(x+offset);
-                    b=es::block_load<bf16,8*width>(x+offset+8*width);
-                } else {
-                    #pragma unroll
-                    for (unsigned m=0; m<8; ++m) {
-                        const int index=entry[1+start+m];
-                        const unsigned slot=index<0 ? entry[1] : index;
-                        const bf16 *v=x+size_t(Gate?slot/8:slot)*in+g*32;
-                        a.template select<width,1>(m*width)=es::block_load<bf16,width>(v);
-                        b.template select<width,1>(m*width)=es::block_load<bf16,width>(v+width);
-                    }
+            for (unsigned c=0; c<Cols; ++c) {
+                const uint8_t *p=packets+((size_t(expert)*tiles+first+c)*groups+g)*stride;
+                auto w0 = unpack<F>(p), w1 = unpack<F>(p+128);
+                es::simd<bf16,256> u0,u1;
+                constexpr unsigned scales=Gate?512:256, step=Format<F>::step;
+                es::simd<float,width> scale=load_scales<F>(p+scales), scale1;
+                es::simd<float,width> us, us1;
+                if constexpr (Format<F>::halves == 2) scale1=load_scales<F>(p+scales+step);
+                if constexpr (Gate) {
+                    u0=unpack<F>(p+256); u1=unpack<F>(p+384);
+                    us=load_scales<F>(p+scales+Format<F>::scales);
+                    if constexpr (Format<F>::halves == 2) us1=load_scales<F>(p+scales+Format<F>::scales+step);
                 }
-                es::simd<float,8*width> zero=0;
-                if constexpr (Format<F>::halves == 1) {
-                    auto dot=es::xmx::dpas<8,8,float>(zero,w0,a);
-                    dot=es::xmx::dpas<8,8,float>(dot,w1,b);
-                    #pragma unroll
-                    for (unsigned m=0; m<8; ++m)
-                        sum.template select<width,1>((start+m)*width)+=dot.template select<width,1>(m*width)*scale;
-                    if constexpr (Gate) {
-                        auto ud=es::xmx::dpas<8,8,float>(zero,u0,a);
-                        ud=es::xmx::dpas<8,8,float>(ud,u1,b);
+                #pragma unroll
+                for (unsigned start=0; start<Batch; start+=8) {
+                    const es::simd<bf16,8*width> as=a.template select<8*width,1>(start*width);
+                    const es::simd<bf16,8*width> bs=b.template select<8*width,1>(start*width);
+                    const unsigned at=c*lanes+start*width;
+                    es::simd<float,8*width> zero=0;
+                    if constexpr (Format<F>::halves == 1) {
+                        auto dot=es::xmx::dpas<8,8,float>(zero,w0,as);
+                        dot=es::xmx::dpas<8,8,float>(dot,w1,bs);
                         #pragma unroll
                         for (unsigned m=0; m<8; ++m)
-                            up.template select<width,1>((start+m)*width)+=ud.template select<width,1>(m*width)*us;
-                    }
-                } else {
-                    auto d0=es::xmx::dpas<8,8,float>(zero,w0,a);
-                    auto d1=es::xmx::dpas<8,8,float>(zero,w1,b);
-                    #pragma unroll
-                    for (unsigned m=0; m<8; ++m) {
-                        sum.template select<width,1>((start+m)*width)+=d0.template select<width,1>(m*width)*scale;
-                        sum.template select<width,1>((start+m)*width)+=d1.template select<width,1>(m*width)*scale1;
-                    }
-                    if constexpr (Gate) {
-                        auto e0=es::xmx::dpas<8,8,float>(zero,u0,a);
-                        auto e1=es::xmx::dpas<8,8,float>(zero,u1,b);
+                            sum.template select<width,1>(at+m*width)+=dot.template select<width,1>(m*width)*scale;
+                        if constexpr (Gate) {
+                            auto ud=es::xmx::dpas<8,8,float>(zero,u0,as);
+                            ud=es::xmx::dpas<8,8,float>(ud,u1,bs);
+                            #pragma unroll
+                            for (unsigned m=0; m<8; ++m)
+                                up.template select<width,1>(at+m*width)+=ud.template select<width,1>(m*width)*us;
+                        }
+                    } else {
+                        auto d0=es::xmx::dpas<8,8,float>(zero,w0,as);
+                        auto d1=es::xmx::dpas<8,8,float>(zero,w1,bs);
                         #pragma unroll
                         for (unsigned m=0; m<8; ++m) {
-                            up.template select<width,1>((start+m)*width)+=e0.template select<width,1>(m*width)*us;
-                            up.template select<width,1>((start+m)*width)+=e1.template select<width,1>(m*width)*us1;
+                            sum.template select<width,1>(at+m*width)+=d0.template select<width,1>(m*width)*scale;
+                            sum.template select<width,1>(at+m*width)+=d1.template select<width,1>(m*width)*scale1;
+                        }
+                        if constexpr (Gate) {
+                            auto e0=es::xmx::dpas<8,8,float>(zero,u0,as);
+                            auto e1=es::xmx::dpas<8,8,float>(zero,u1,bs);
+                            #pragma unroll
+                            for (unsigned m=0; m<8; ++m) {
+                                up.template select<width,1>(at+m*width)+=e0.template select<width,1>(m*width)*us;
+                                up.template select<width,1>(at+m*width)+=e1.template select<width,1>(m*width)*us1;
+                            }
                         }
                     }
                 }
             }
         }
         if constexpr (!Serial) {
-            es::slm_block_store<float,lanes>(part*part_bytes,sum);
-            if constexpr (Gate) es::slm_block_store<float,lanes>(part*part_bytes+lanes*sizeof(float),up);
+            slm_store_pieces<span>(part*part_bytes,sum);
+            if constexpr (Gate) slm_store_pieces<span>(part*part_bytes+span*sizeof(float),up);
             es::barrier();
         }
-        if (!part) {
-            if constexpr (!Serial) {
-                for (unsigned j=1; j<parts; ++j) {
-                    sum+=es::slm_block_load<float,lanes>(j*part_bytes);
-                    if constexpr (Gate) up+=es::slm_block_load<float,lanes>(j*part_bytes+lanes*sizeof(float));
-                }
+        if (part) return;
+        if constexpr (!Serial) {
+            for (unsigned j=1; j<parts; ++j) {
+                sum+=slm_load_pieces<span>(j*part_bytes);
+                if constexpr (Gate) up+=slm_load_pieces<span>(j*part_bytes+span*sizeof(float));
             }
-            if constexpr (Format<F>::global) {
-                const float *global=global_scales<F>(packets,out/width,groups,stride);
-                if constexpr (Gate) {
-                    sum*=global[2*expert];
-                    up*=global[2*expert+1];
-                } else sum*=global[expert];
-            }
-            if constexpr (Gate) sum=sum*up/(1.f+es::exp(-sum));
+        }
+        if constexpr (Format<F>::global) {
+            const float *global=global_scales<F>(packets,tiles,groups,stride);
+            if constexpr (Gate) {
+                sum*=global[2*expert];
+                up*=global[2*expert+1];
+            } else sum*=global[expert];
+        }
+        if constexpr (Gate) sum=sum*up/(1.f+es::exp(-sum));
+        #pragma unroll
+        for (unsigned c=0; c<Cols; ++c) {
+            const unsigned tile=first+c;
             if constexpr (Packed && Gate) {
                 // Gate and down share this route tile. Write its BF16 DPAS
                 // operand directly, including the harmless inactive tail lanes.
                 static_assert(Batch == 8);
-                es::simd<bf16,lanes> packed=sum;
-                es::block_store(activated+size_t(job)*lanes,packed);
-                return;
-            }
-            #pragma unroll
-            for (unsigned m=0; m<Batch; ++m) {
-                const int slot=entry[1+m];
-                if (slot>=0) {
-                    const size_t offset=size_t(slot)*out+tile*width;
-                    es::simd<float,width> row=sum.template select<width,1>(m*width);
-                    if constexpr (Gate) {
-                        es::simd<bf16,width> rounded=row;
-                        es::block_store(activated+offset,rounded);
-                    } else es::block_store(down+offset,row);
+                es::simd<bf16,lanes> packed=sum.template select<lanes,1>(c*lanes);
+                es::block_store(activated+(size_t(route)*tiles+tile)*lanes,packed);
+                continue;
+            } else {
+                #pragma unroll
+                for (unsigned m=0; m<Batch; ++m) {
+                    const int slot=entry[1+m];
+                    if (slot>=0) {
+                        const size_t offset=size_t(slot)*out+tile*width;
+                        es::simd<float,width> row=sum.template select<width,1>(c*lanes+m*width);
+                        if constexpr (Gate) {
+                            es::simd<bf16,width> rounded=row;
+                            es::block_store(activated+offset,rounded);
+                        } else es::block_store(down+offset,row);
+                    }
                 }
             }
         }
     });
 }
 
-template<unsigned Batch, bool Packed=false, bool SerialDown=false, bool Limited=false, int F=int4>
+// Prompt chunks: two column tiles per work-item (measured on the B70: about a quarter faster than one).
+template<unsigned Batch, bool Packed=false, bool SerialDown=false, bool Limited=false, int F=int4,
+         unsigned Cols=(Packed ? 2 : 1)>
 static int grouped_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
         const int64_t *order, const float *weights, const uint8_t *gate_up, const uint8_t *down,
         int32_t *map, bf16 *act, float *partial, bf16 *out, const bf16 *shared,
@@ -490,8 +525,8 @@ static int grouped_xmx(sycl::queue *q, const bf16 *x, const int64_t *ids,
             if constexpr (Batch == 8) route_tiles(*q,ids,order,map,slots,max_tiles);
             else throw std::invalid_argument("16-slot projection requires counted routes");
         } else counted_route_tiles<Batch,Limited>(*q,ids,map,slots,max_tiles,valid_tokens);
-        grouped_projection<true,Batch,Packed,false,F>(*q,map,x,gate_up,act,partial,max_tiles);
-        grouped_projection<false,Batch,Packed,SerialDown,F>(*q,map,act,down,act,partial,max_tiles);
+        grouped_projection<true,Batch,Packed,false,F,Cols>(*q,map,x,gate_up,act,partial,max_tiles);
+        grouped_projection<false,Batch,Packed,SerialDown,F,Cols>(*q,map,act,down,act,partial,max_tiles);
         q->parallel_for(sycl::range<1>(tokens*2048/16),[=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
             const unsigned token=id[0]/128, col=id[0]%128*16;
             if constexpr (Limited) {

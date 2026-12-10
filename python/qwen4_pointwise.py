@@ -7,6 +7,37 @@ from torch.nn import functional as F
 import qwen4_kv
 
 
+
+class DeltaChunks:
+    """Chunked prompt DeltaNet recurrence (64-token chunks), at most `piece` rows per launch."""
+
+    piece = 2048
+
+    def __init__(self, library):
+        self.kernel = library.qwen4_delta_chunks
+        self.kernel.argtypes = [c.c_void_p]*10 + [c.c_size_t, c.c_char_p, c.c_size_t]
+        self.kernel.restype = c.c_int
+        library.qwen4_delta_chunks_work.argtypes = [c.c_size_t]
+        library.qwen4_delta_chunks_work.restype = c.c_size_t
+        self.work = library.qwen4_delta_chunks_work
+
+    def __call__(self, query, key, value, logdecay, beta, out, final, initial=None):
+        # Pieces start on chunk boundaries, so splitting does not change the arithmetic.
+        n = query.size(0)
+        out = out.view(n, -1)
+        work = query.new_empty((self.work(min(n, self.piece)),))
+        stream = torch.xpu.current_stream(query.device)
+        error = c.create_string_buffer(256)
+        for start in range(0, n, self.piece):
+            end = min(start + self.piece, n)
+            first = initial if start == 0 else final
+            if self.kernel(stream.sycl_queue, query[start:end].data_ptr(), key[start:end].data_ptr(),
+                           value[start:end].data_ptr(), logdecay[start:end].data_ptr(),
+                           beta[start:end].data_ptr(), out[start:end].data_ptr(), final.data_ptr(),
+                           None if first is None else first.data_ptr(), work.data_ptr(), end - start,
+                           error, len(error)):
+                raise RuntimeError(error.value.decode())
+
 class DecodeOps:
     def __init__(self, library, qsa_fixed_stride=False, fused_hc_up=False, hc_down_group=None, merged_qkv=False,
                  short_attention=False, fused_route=False, shared_fixed_stride=False, up_g32=False, prompt_fusions=False):
@@ -45,6 +76,10 @@ class DecodeOps:
         self.prompt_conv = self.bind(library.qwen4_prompt_conv, 4, count=True)
         resume_conv = getattr(library,"qwen4_prompt_conv_resume",None)
         self.prompt_conv_resume = self.bind(resume_conv,4,count=True) if resume_conv is not None else None
+        # Variants reading qkv and z in place in the merged projection output (row stride as last count).
+        self.prompt_conv_strided = self.strided(library,"qwen4_prompt_conv_strided",4)
+        self.prompt_conv_resume_strided = self.strided(library,"qwen4_prompt_conv_resume_strided",4)
+        self.prompt_delta_norm_strided = self.strided(library,"qwen4_prompt_delta_norm_strided",4,epsilon=True)
         self.delta_operands = self.bind(library.qwen4_delta_operands, 5, count=True)
         self.short_delta_mask = None
         zero_pair = getattr(library, "qwen4_delta_zero_pair", None)
@@ -55,6 +90,10 @@ class DecodeOps:
                 raise ValueError("long prompt fusion requires a kernel library built from this source (make kiloarc)")
             self.prompt_delta_inputs = self.bind(library.qwen4_prompt_delta_inputs,11,count=True)
             self.prompt_delta_norm = self.bind(library.qwen4_prompt_delta_norm,4,epsilon=True,count=True)
+            self.delta_chunks = None
+            if hasattr(library,"qwen4_delta_chunks") and hasattr(library,"qwen4_prompt_delta_inputs_log"):
+                self.prompt_delta_inputs_log = self.bind(library.qwen4_prompt_delta_inputs_log,11,count=True)
+                self.delta_chunks = DeltaChunks(library)
         self.delta_norm = self.bind(library.qwen4_delta_norm, 4, epsilon=True)
         self.hc_combine = self.bind(library.qwen4_hc_combine, 3, count=True)
         self.hc_project = self.bind(library.qwen4_hc_projection, 6, count=True)
@@ -110,6 +149,23 @@ class DecodeOps:
         if self.invariant_qsa is not None:
             self.invariant_qsa.argtypes = [c.c_void_p]*10+[c.c_size_t]*2+[c.c_float,c.c_char_p,c.c_size_t]
             self.invariant_qsa.restype = c.c_int
+        # Several verification rows of sparse decode in one submission per stage.
+        self.live_index_n = getattr(library, "qwen4_qsa_live_index_n", None)
+        if self.live_index_n is not None:
+            self.live_index_n.argtypes = [c.c_void_p]*7+[c.c_size_t]*3+[c.c_char_p,c.c_size_t]
+            self.live_index_n.restype = c.c_int
+        self.live_gather_n = getattr(library, "qwen4_qsa_live_gather_n", None)
+        if self.live_gather_n is not None:
+            self.live_gather_n.argtypes = [c.c_void_p]*7+[c.c_size_t]*3+[c.c_char_p,c.c_size_t]
+            self.live_gather_n.restype = c.c_int
+        self.invariant_qsa_n = getattr(library, "qwen4_invariant_qsa_n", None)
+        if self.invariant_qsa_n is not None:
+            self.invariant_qsa_n.argtypes = [c.c_void_p]*10+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
+            self.invariant_qsa_n.restype = c.c_int
+        self.invariant_qsa_shared_n = getattr(library, "qwen4_invariant_qsa_shared_n", None)
+        if self.invariant_qsa_shared_n is not None:
+            self.invariant_qsa_shared_n.argtypes = [c.c_void_p]*10+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
+            self.invariant_qsa_shared_n.restype = c.c_int
         self.index_update = getattr(library, "qwen4_index_update", None)
         if self.index_update is not None:
             self.index_update.argtypes = [c.c_void_p]*10+[c.c_float,c.c_char_p,c.c_size_t]
@@ -127,6 +183,12 @@ class DecodeOps:
         if self.prompt_dense_av is not None:
             self.prompt_dense_av.argtypes = [c.c_void_p]*6+[c.c_size_t,c.c_char_p,c.c_size_t]
             self.prompt_dense_av.restype = c.c_int
+        softmax = getattr(library,"qwen4_prompt_causal_softmax",None)
+        self.prompt_softmax = None
+        if softmax is not None:
+            softmax.argtypes = [c.c_void_p]*2+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
+            softmax.restype = c.c_int
+            self.prompt_softmax = softmax
         self.sample_small = getattr(library,"qwen4_sample_topk",None)
         if self.sample_small is not None:
             self.sample_small.argtypes = [c.c_void_p]*5+[c.c_size_t,c.c_float,c.c_float,c.c_char_p,c.c_size_t]
@@ -159,6 +221,15 @@ class DecodeOps:
             raise RuntimeError(error.value.decode())
         return selected
 
+    def causal_softmax(self, scores, offset, scale):
+        """Scale, causal mask and FP32 softmax of contiguous BF16 scores [1,16,rows,keys], in place."""
+        rows, keys = scores.shape[-2:]
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(scores.device).sycl_queue
+        if self.prompt_softmax(queue,scores.data_ptr(),rows,keys,offset,scale,error,len(error)):
+            raise RuntimeError(error.value.decode())
+        return scores
+
     def dense_prompt_values(self,weights,values,gate):
         rows = gate.size(1)
         pitch = (rows+15)//16*16
@@ -185,6 +256,22 @@ class DecodeOps:
                              error,len(error)):
             raise RuntimeError(error.value.decode())
         return selected
+
+    @staticmethod
+    def strided(library, name, n, epsilon=False):
+        kernel = getattr(library, name, None)
+        if kernel is None:
+            return None
+        kernel.argtypes = [c.c_void_p] * (n + 1) + ([c.c_float] if epsilon else []) + [c.c_size_t] * 2 \
+            + [c.c_char_p, c.c_size_t]
+        kernel.restype = c.c_int
+        def call(*tensors, eps=None, tokens, stride):
+            error = c.create_string_buffer(256)
+            stream = torch.xpu.current_stream(tensors[0].device)
+            extra = ((eps,) if epsilon else ()) + (tokens, stride)
+            if kernel(stream.sycl_queue, *(t.data_ptr() for t in tensors), *extra, error, len(error)):
+                raise RuntimeError(error.value.decode())
+        return call
 
     @staticmethod
     def bind(kernel, n, epsilon=False, count=False):
@@ -578,6 +665,87 @@ class DecodeOps:
             # this matches dense decode exactly.
             return self.invariant_attention(q,selected_keys,selected_values,gate,last,pitch,scale)
         return self.native_attention(q,selected_keys,selected_values,gate,last,pitch,scale,sparse=True)
+
+    @property
+    def dense_rows_ready(self):
+        return (self.invariant_qsa_shared_n is not None and self.invariant_qsa is not None
+                and getattr(self, "sigmoid_lut", None) is not None)
+
+    def dense_attention_rows(self, q, keys, values, gate, positions, slots, scale):
+        """Dense decode of 2-4 consecutive rows over one cache, each row exactly as
+        invariant_attention computes it alone. q is (1, 16, rows, 256), gate (1, rows, 16, 256)
+        with row stride 8192, positions (rows,) the rows' absolute positions."""
+        rows = q.size(2)
+        if qwen4_kv.is_rows(keys):
+            keys, values = qwen4_kv.dense(keys[:, :, :slots], values[:, :, :slots])
+        capacity = keys.size(2)
+        if (not 2 <= rows <= 4 or q.shape != (1,16,rows,256) or gate.shape != (1,rows,16,256)
+                or gate.stride(1) != 8192 or gate.stride(-2) != 512 or gate.stride(-1) != 1
+                or positions.shape != (rows,) or positions.dtype != torch.int64
+                or not 0 < slots <= min(2051, capacity)
+                or not keys.is_contiguous() or not values.is_contiguous()):
+            raise ValueError("unexpected dense QSA rows layout")
+        positions = positions.contiguous()
+        grouped = q.transpose(1,2).contiguous()
+        out = q.new_empty((1,rows,4096))
+        scores = q.new_empty((rows,16,slots))
+        probabilities = q.new_empty((rows,16,(slots+15)//16*16))
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(q.device).sycl_queue
+        tensors = (grouped,keys,values,gate,self.sigmoid_lut,positions,scores,out,probabilities)
+        if self.invariant_qsa_shared_n(queue,*(t.data_ptr() for t in tensors),rows,slots,capacity,scale,
+                                       error,len(error)):
+            raise RuntimeError(error.value.decode())
+        return out
+
+    @property
+    def sparse_rows_ready(self):
+        return (self.live_index_n is not None and self.live_gather_n is not None
+                and self.invariant_qsa_n is not None and self.invariant_qsa is not None)
+
+    def sparse_attention_rows(self, q, keys, values, gate, positions, query, pools, slots, scale):
+        """Sparse decode of 2-4 consecutive rows, each with the arithmetic of sparse_attention
+        on that row alone. q is (1, 16, rows, 256), gate (1, rows, 16, 256) with row stride
+        8192, query (1, rows, 4, 128). Returns (1, rows, 4096)."""
+        rows = positions.numel()
+        groups, keep, pitch = slots//4, 512, 2051
+        if (not 2 <= rows <= 4 or query.shape != (1,rows,4,128) or query.dtype != torch.bfloat16
+                or pools.dtype != query.dtype or not pools.is_contiguous() or groups > pools.size(1)
+                or groups < keep):
+            raise ValueError("unexpected QSA row index layout")
+        if (keys.shape != values.shape or keys.size(1) != 2 or keys.size(2) != slots
+                or not keys.is_contiguous() or not values.is_contiguous()
+                or q.shape != (1,16,rows,256) or gate.shape != (1,rows,16,256) or gate.stride(1) != 8192
+                or gate.stride(-2) != 512 or gate.stride(-1) != 1
+                or positions.shape != (rows,) or not positions.is_contiguous()):
+            raise ValueError("unexpected QSA row cache layout")
+        scores = query.new_empty((rows,groups),dtype=torch.float32)
+        indices = positions.new_empty((rows,pitch))
+        last = positions.new_empty(rows)
+        selected_keys,selected_values = (v.new_empty((rows,2,pitch,256)) for v in (keys,values))
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(q.device).sycl_queue
+        tensors = (query.contiguous(),pools,positions,scores,indices,last)
+        if self.live_index_n(queue,*(t.data_ptr() for t in tensors),groups,keep,rows,error,len(error)):
+            raise RuntimeError(error.value.decode())
+        tensors = (keys,values,indices,selected_keys,selected_values,last)
+        if qwen4_kv.is_rows(keys):
+            status = self.gather_rows(queue,*(t.data_ptr() for t in tensors),rows,keys.size(2),pitch,
+                                      qwen4_kv.code(keys),error,len(error))
+        else:
+            status = self.live_gather_n(queue,*(t.data_ptr() for t in tensors),keys.size(2),pitch,rows,
+                                        error,len(error))
+        if status:
+            raise RuntimeError(error.value.decode())
+        # Row-major queries: each row's sixteen heads are one 4096-wide block.
+        grouped = q.transpose(1,2).contiguous()
+        out = q.new_empty((1,rows,4096))
+        logits = q.new_empty((rows,16,pitch))
+        probabilities = q.new_empty((rows,16,(pitch+15)//16*16))
+        tensors = (grouped,selected_keys,selected_values,gate,self.sigmoid_lut,last,logits,out,probabilities)
+        if self.invariant_qsa_n(queue,*(t.data_ptr() for t in tensors),rows,pitch,pitch,scale,error,len(error)):
+            raise RuntimeError(error.value.decode())
+        return out
 
     def sparse_attention_pair(self, q, keys, values, gate, positions, query, pools, slots, scale):
         groups, keep, pitch = slots//4, 512, 2051

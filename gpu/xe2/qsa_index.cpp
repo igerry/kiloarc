@@ -59,9 +59,10 @@ extern "C" int qwen4_qsa_score_bf16(sycl::queue *q, const float *query, const bf
     return score_groups(q,query,compressed,scores,groups,error,bytes);
 }
 
+template<size_t lanes=256>
 static inline void emit_groups(sycl::nd_item<1> it, const float *scores, float threshold,
                                int64_t *indices, size_t groups, size_t keep, size_t tail) {
-    constexpr size_t lanes=256, ratio=4;
+    constexpr size_t ratio=4;
     const auto wg=it.get_group();
     const size_t lane=it.get_local_linear_id();
     const size_t stride=(groups+lanes-1)/lanes;
@@ -105,16 +106,17 @@ extern "C" int qwen4_qsa_cutoff(sycl::queue *q, const float *scores, const float
 // the selected radix bin, then emit the chosen keys in the same workgroup.
 // Up to 8,192 groups (32,768 tokens) each lane keeps its scores in registers.
 // Longer contexts re-read the scores from memory on every radix pass; both
-// variants select the same groups.
-constexpr size_t register_groups=8192, max_index_groups=size_t(1)<<22;
+// variants select the same groups. Above 4,096 groups the work-group has 1,024
+// lanes instead of 256 to fill the Xe core; the selection does not depend on it.
+constexpr size_t register_groups=8192, wide_groups=4096, max_index_groups=size_t(1)<<22;
 
-template<bool Global>
+template<bool Global, unsigned Lanes>
 static int rank_groups_impl(sycl::queue *q, const float *scores, int64_t *indices,
                        size_t max_groups, size_t budget, size_t fixed_tail, char *error, size_t bytes,
                        const int64_t *last, int64_t *selected_last,
                        size_t rows, size_t prefix, size_t output_pitch) {
     return submit([&] {
-        constexpr unsigned lanes=256, bins=256, banks=8, max_scores=register_groups;
+        constexpr unsigned lanes=Lanes, bins=256, banks=8, max_scores=register_groups;
         if (!max_groups || max_groups>(Global ? max_index_groups : max_scores) || !budget
             || budget>max_groups || fixed_tail>=4)
             throw std::invalid_argument("invalid QSA radix selection dimensions");
@@ -151,7 +153,7 @@ static int rank_groups_impl(sycl::queue *q, const float *scores, int64_t *indice
                 const unsigned lo=sycl::reduce_over_group(wg,lowest,sycl::minimum<unsigned>());
                 const unsigned hi=sycl::reduce_over_group(wg,highest,sycl::maximum<unsigned>());
                 if (lo==hi) {
-                    emit_groups(it,row_scores,sycl::bit_cast<float>(lo),selected,groups,keep,tail);
+                    emit_groups<lanes>(it,row_scores,sycl::bit_cast<float>(lo),selected,groups,keep,tail);
                     return;
                 }
 
@@ -159,7 +161,8 @@ static int rank_groups_impl(sycl::queue *q, const float *scores, int64_t *indice
                 unsigned mask=shift==24 ? 0u : (~0u << (shift+8));
                 unsigned prefix=hi & mask, rank=keep;
                 for (;;) {
-                    for (unsigned b=0; b<banks; ++b) histogram[b*bins+lane]=0;
+                    if (lane<bins)
+                        for (unsigned b=0; b<banks; ++b) histogram[b*bins+lane]=0;
                     it.barrier(sycl::access::fence_space::local_space);
                     for (unsigned i=0; i<size; ++i) {
                         const unsigned value=KILOARC_BIT(i);
@@ -169,7 +172,8 @@ static int rank_groups_impl(sycl::queue *q, const float *scores, int64_t *indice
                     it.barrier(sycl::access::fence_space::local_space);
                     const unsigned digit=255u-lane;
                     unsigned count=0;
-                    for (unsigned b=0; b<banks; ++b) count+=histogram[b*bins+digit];
+                    if (lane<bins)
+                        for (unsigned b=0; b<banks; ++b) count+=histogram[b*bins+digit];
                     const unsigned above=sycl::exclusive_scan_over_group(wg,count,sycl::plus<unsigned>());
                     if (above<rank && rank<=above+count) {
                         winner[0]=digit;
@@ -198,7 +202,7 @@ static int rank_groups_impl(sycl::queue *q, const float *scores, int64_t *indice
                     it.barrier(sycl::access::fence_space::local_space);
                     shift=sycl::max(0,shift-8);
                 }
-                emit_groups(it,row_scores,sycl::bit_cast<float>(prefix),selected,groups,keep,tail);
+                emit_groups<lanes>(it,row_scores,sycl::bit_cast<float>(prefix),selected,groups,keep,tail);
 #undef KILOARC_BIT
             });
         });
@@ -209,11 +213,14 @@ static int rank_groups(sycl::queue *q, const float *scores, int64_t *indices,
                        size_t max_groups, size_t budget, size_t fixed_tail, char *error, size_t bytes,
                        const int64_t *last=nullptr, int64_t *selected_last=nullptr,
                        size_t rows=1, size_t prefix=0, size_t output_pitch=0) {
+    if (max_groups<=wide_groups)
+        return rank_groups_impl<false,256>(q,scores,indices,max_groups,budget,fixed_tail,error,bytes,
+                                           last,selected_last,rows,prefix,output_pitch);
     if (max_groups<=register_groups)
-        return rank_groups_impl<false>(q,scores,indices,max_groups,budget,fixed_tail,error,bytes,
+        return rank_groups_impl<false,1024>(q,scores,indices,max_groups,budget,fixed_tail,error,bytes,
+                                            last,selected_last,rows,prefix,output_pitch);
+    return rank_groups_impl<true,1024>(q,scores,indices,max_groups,budget,fixed_tail,error,bytes,
                                        last,selected_last,rows,prefix,output_pitch);
-    return rank_groups_impl<true>(q,scores,indices,max_groups,budget,fixed_tail,error,bytes,
-                                  last,selected_last,rows,prefix,output_pitch);
 }
 
 extern "C" int qwen4_qsa_radix(sycl::queue *q, const float *scores, int64_t *indices,
@@ -233,14 +240,16 @@ extern "C" int qwen4_qsa_live_index(sycl::queue *q, const bf16 *query, const bf1
     return rank_groups(q,scores,indices,groups,keep,0,error,bytes,last,selected_last);
 }
 
-// Score the two consecutive queries together while loading each pooled key once.
-extern "C" int qwen4_qsa_live_index_pair(sycl::queue *q, const bf16 *query, const bf16 *pools,
+// Score consecutive queries together while loading each pooled key once. Each row
+// repeats the one-row score arithmetic of score_groups.
+template<unsigned Rows>
+static int live_index_rows(sycl::queue *q, const bf16 *query, const bf16 *pools,
         const int64_t *last, float *scores, int64_t *indices, int64_t *selected_last,
         size_t groups, size_t keep, char *error, size_t bytes) {
-    constexpr size_t lanes=16, subgroups=8, width=128, heads=4, rows=2, pitch=2051;
+    constexpr size_t lanes=16, subgroups=8, width=128, heads=4, pitch=2051;
     if (!q->has_property<sycl::property::queue::in_order>() ||
         !groups || groups>max_index_groups || keep!=512 || keep>groups) {
-        std::snprintf(error,bytes,"invalid QSA pair index dimensions or queue");
+        std::snprintf(error,bytes,"invalid QSA row index dimensions or queue");
         return 1;
     }
     if (submit([&] {
@@ -249,20 +258,21 @@ extern "C" int qwen4_qsa_live_index_pair(sycl::queue *q, const bf16 *query, cons
                                          [[sycl::reqd_sub_group_size(lanes)]] {
             const auto sg=it.get_sub_group();
             const size_t group=it.get_global_linear_id()/lanes, lane=sg.get_local_linear_id();
-            const size_t first=(size_t(last[0])+1)/4, second=(size_t(last[1])+1)/4;
-            if (group>=groups || group>=second || second<=keep) return;
-            float sum[rows][heads]={};
+            // Rows are consecutive positions: the last row reaches the most groups.
+            const size_t final=(size_t(last[Rows-1])+1)/4;
+            if (group>=groups || group>=final || final<=keep) return;
+            float sum[Rows][heads]={};
             for (size_t j=lane; j<width; j+=lanes) {
                 const float key=float(pools[group*width+j]);
                 #pragma unroll
-                for (size_t row=0; row<rows; ++row)
+                for (size_t row=0; row<Rows; ++row)
                     #pragma unroll
                     for (size_t h=0; h<heads; ++h)
                         sum[row][h]=sycl::fma(float(query[(row*heads+h)*width+j]),key,sum[row][h]);
             }
             #pragma unroll
-            for (size_t row=0; row<rows; ++row) {
-                const size_t complete=row ? second : first;
+            for (size_t row=0; row<Rows; ++row) {
+                const size_t complete=(size_t(last[row])+1)/4;
                 if (group<complete && complete>keep) {
                     float score=0;
                     #pragma unroll
@@ -273,7 +283,28 @@ extern "C" int qwen4_qsa_live_index_pair(sycl::queue *q, const bf16 *query, cons
             }
         });
     },error,bytes)) return 1;
-    return rank_groups(q,scores,indices,groups,keep,0,error,bytes,last,selected_last,rows,0,pitch);
+    return rank_groups(q,scores,indices,groups,keep,0,error,bytes,last,selected_last,Rows,0,pitch);
+}
+
+extern "C" int qwen4_qsa_live_index_pair(sycl::queue *q, const bf16 *query, const bf16 *pools,
+        const int64_t *last, float *scores, int64_t *indices, int64_t *selected_last,
+        size_t groups, size_t keep, char *error, size_t bytes) {
+    return live_index_rows<2>(q,query,pools,last,scores,indices,selected_last,groups,keep,error,bytes);
+}
+
+// Up to four consecutive rows (verification of several drafts): one score and one
+// selection submission, each row selected as qwen4_qsa_live_index selects it.
+extern "C" int qwen4_qsa_live_index_n(sycl::queue *q, const bf16 *query, const bf16 *pools,
+        const int64_t *last, float *scores, int64_t *indices, int64_t *selected_last,
+        size_t groups, size_t keep, size_t rows, char *error, size_t bytes) {
+    switch (rows) {
+    case 2: return live_index_rows<2>(q,query,pools,last,scores,indices,selected_last,groups,keep,error,bytes);
+    case 3: return live_index_rows<3>(q,query,pools,last,scores,indices,selected_last,groups,keep,error,bytes);
+    case 4: return live_index_rows<4>(q,query,pools,last,scores,indices,selected_last,groups,keep,error,bytes);
+    default:
+        std::snprintf(error,bytes,"QSA row index needs two to four rows");
+        return 1;
+    }
 }
 
 // Projected queries contain four heads. Two adjacent queries fill the eight
@@ -419,6 +450,10 @@ extern "C" int qwen4_qsa_live_gather_pair(sycl::queue *q, const bf16 *keys, cons
                               error,bytes,selected_last);
 }
 
+extern "C" int qwen4_qsa_live_gather_n(sycl::queue *q, const bf16 *keys, const bf16 *values,
+        const int64_t *indices, bf16 *selected_keys, bf16 *selected_values, const int64_t *selected_last,
+        size_t context, size_t pitch, size_t rows, char *error, size_t bytes);
+
 // RMS norm with (1+weight) over one 128-wide index head, then RoPE on its first 64 lanes.
 // Shared by the one-row and the many-row update, so both round identically.
 static inline bf16 index_norm_rope(const sycl::nd_item<1> &it, const sycl::local_accessor<bf16,1> &norm,
@@ -519,23 +554,27 @@ extern "C" int qwen4_index_update_rows(sycl::queue *q, const bf16 *projected, co
     }, error, bytes);
 }
 
-extern "C" int qwen4_live_gather_grouped(sycl::queue *q, const bf16 *keys, const bf16 *values,
+// Four slots per work-item; Rows consecutive verification rows in one submission.
+template<unsigned Rows=1>
+static int gather_grouped(sycl::queue *q, const bf16 *keys, const bf16 *values,
         const int64_t *indices, bf16 *selected_keys, bf16 *selected_values, const int64_t *last,
         size_t context, size_t pitch, char *error, size_t bytes) {
     return submit([&] {
-        constexpr size_t width=256, chunk=4;
+        constexpr size_t width=256, chunk=4, heads=2;
         const size_t groups=(pitch+chunk-1)/chunk;
-        q->parallel_for(sycl::range<1>(2*groups),[=](sycl::id<1> it) SYCL_ESIMD_KERNEL {
-            const size_t work=it[0], head=work/groups, begin=(work%groups)*chunk;
-            const size_t used=size_t(*last)+1;
+        q->parallel_for(sycl::range<1>(Rows*heads*groups),[=](sycl::id<1> it) SYCL_ESIMD_KERNEL {
+            const size_t work=it[0], row=work/(heads*groups), head=(work/groups)%heads;
+            const size_t begin=(work%groups)*chunk;
+            const size_t used=size_t(last[row])+1;
+            const int64_t *row_indices=indices+row*pitch;
             const es::simd<bf16,width> zero=bf16(0.f);
             #pragma unroll
             for (size_t lane=0;lane<chunk;++lane) {
                 const size_t slot=begin+lane;
                 if (slot>=pitch) continue;
-                const size_t dst=(head*pitch+slot)*width;
+                const size_t dst=((row*heads+head)*pitch+slot)*width;
                 if (slot<used) {
-                    const size_t src=(head*context+indices[slot])*width;
+                    const size_t src=(head*context+row_indices[slot])*width;
                     es::block_store(selected_keys+dst,es::block_load<bf16,width>(keys+src));
                     es::block_store(selected_values+dst,es::block_load<bf16,width>(values+src));
                 } else {
@@ -545,4 +584,26 @@ extern "C" int qwen4_live_gather_grouped(sycl::queue *q, const bf16 *keys, const
             }
         });
     }, error, bytes);
+}
+
+extern "C" int qwen4_live_gather_grouped(sycl::queue *q, const bf16 *keys, const bf16 *values,
+        const int64_t *indices, bf16 *selected_keys, bf16 *selected_values, const int64_t *last,
+        size_t context, size_t pitch, char *error, size_t bytes) {
+    return gather_grouped<1>(q,keys,values,indices,selected_keys,selected_values,last,context,pitch,error,bytes);
+}
+
+extern "C" int qwen4_qsa_live_gather_n(sycl::queue *q, const bf16 *keys, const bf16 *values,
+        const int64_t *indices, bf16 *selected_keys, bf16 *selected_values, const int64_t *selected_last,
+        size_t context, size_t pitch, size_t rows, char *error, size_t bytes) {
+    switch (rows) {
+    case 2: return gather_grouped<2>(q,keys,values,indices,selected_keys,selected_values,selected_last,
+                                     context,pitch,error,bytes);
+    case 3: return gather_grouped<3>(q,keys,values,indices,selected_keys,selected_values,selected_last,
+                                     context,pitch,error,bytes);
+    case 4: return gather_grouped<4>(q,keys,values,indices,selected_keys,selected_values,selected_last,
+                                     context,pitch,error,bytes);
+    default:
+        std::snprintf(error,bytes,"QSA row gather needs two to four rows");
+        return 1;
+    }
 }

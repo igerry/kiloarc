@@ -152,9 +152,9 @@ def check_gather(fmt):
     rows = qwen4_kv.quantize(sample(2, context, 3))
     dk, dv = qwen4_kv.dense(rows, rows)
     g = torch.Generator().manual_seed(4)
-    for count in (1, 2):
+    for count in (1, 2, 4):
         indices = torch.randint(0, context, (count, pitch), generator=g).to(DEVICE)
-        last = torch.tensor([pitch - 1, 1000][:count], device=DEVICE)
+        last = torch.tensor([pitch - 1, 1000, 2047, 3][:count], device=DEVICE)
         sel_k = torch.full((count, 2, pitch, 256), 7., dtype=torch.bfloat16, device=DEVICE)
         sel_v = torch.full_like(sel_k, 7.)
         error = ctypes.create_string_buffer(256)

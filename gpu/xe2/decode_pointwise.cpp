@@ -137,18 +137,29 @@ extern "C" int qwen4_conv_step(sycl::queue *q, const bf16 *input, bf16 *state, c
     }, error, n);
 }
 
-extern "C" int qwen4_prompt_delta_norm(sycl::queue *q, const bf16 *value, const bf16 *gate,
-                                const bf16 *weight, bf16 *out, float eps, size_t tokens, char *error, size_t n) {
+// gate_stride: elements between gate rows (the gate may be columns of a wider projection).
+static int prompt_delta_norm(sycl::queue *q, const bf16 *value, const bf16 *gate, const bf16 *weight, bf16 *out,
+                             float eps, size_t tokens, size_t gate_stride, char *error, size_t n) {
     return dispatch([&] {
         q->parallel_for(sycl::nd_range<1>(tokens * 32 * 128, 128), [=](sycl::nd_item<1> it) {
             const size_t i = it.get_global_linear_id();
-            const float v = float(value[i]), z = float(gate[i]);
+            const float v = float(value[i]), z = float(gate[i / 4096 * gate_stride + i % 4096]);
             const float sum = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
             const bf16 norm = bf16(v * sycl::rsqrt(sum / 128.f + eps));
             const bf16 scaled = bf16(float(norm) * float(weight[i % 128]));
             out[i] = bf16(float(scaled) * sigmoid(z));
         });
     }, error, n);
+}
+
+extern "C" int qwen4_prompt_delta_norm(sycl::queue *q, const bf16 *value, const bf16 *gate,
+                                const bf16 *weight, bf16 *out, float eps, size_t tokens, char *error, size_t n) {
+    return prompt_delta_norm(q, value, gate, weight, out, eps, tokens, 4096, error, n);
+}
+
+extern "C" int qwen4_prompt_delta_norm_strided(sycl::queue *q, const bf16 *value, const bf16 *gate,
+        const bf16 *weight, bf16 *out, float eps, size_t tokens, size_t gate_stride, char *error, size_t n) {
+    return prompt_delta_norm(q, value, gate, weight, out, eps, tokens, gate_stride, error, n);
 }
 
 extern "C" int qwen4_delta_norm(sycl::queue *q, const bf16 *value, const bf16 *gate,
@@ -169,14 +180,21 @@ extern "C" int qwen4_delta_norm(sycl::queue *q, const bf16 *value, const bf16 *g
 extern "C" int qwen4_hc_combine(sycl::queue *q, const bf16 *norm, const bf16 *projected, bf16 *out,
                                 size_t tokens, char *error, size_t n) {
     return dispatch([&] {
-        q->parallel_for(sycl::range<1>(tokens * 2048), [=](sycl::id<1> id) {
-            const size_t t = id[0] / 2048, h = id[0] % 2048;
-            float sum = 0;
+        // Four adjacent channels per work-item, loaded as one vector; the same arithmetic per channel.
+        using Vec = sycl::vec<bf16,4>;
+        q->parallel_for(sycl::range<1>(tokens * 512), [=](sycl::id<1> id) {
+            const size_t t = id[0] / 512, h = id[0] % 512 * 4;
+            float sum[4] = {};
             for (size_t stream = 0; stream < 4; ++stream) {
                 const size_t i = (t * 4 + stream) * 2048 + h;
-                sum += float(bf16(float(norm[i]) * float(bf16(sigmoid(float(projected[i]))))));
+                const Vec a = *reinterpret_cast<const Vec*>(norm + i);
+                const Vec b = *reinterpret_cast<const Vec*>(projected + i);
+                for (int j = 0; j < 4; ++j)
+                    sum[j] += float(bf16(float(a[j]) * float(bf16(sigmoid(float(b[j]))))));
             }
-            out[id] = bf16(sum * .25f);
+            Vec result;
+            for (int j = 0; j < 4; ++j) result[j] = bf16(sum[j] * .25f);
+            *reinterpret_cast<Vec*>(out + t * 2048 + h) = result;
         });
     }, error, n);
 }
@@ -202,19 +220,25 @@ static int hc_norm(sycl::queue *q, const bf16 *x, const bf16 *weight, bf16 *out,
                 float gate = 0;
                 if constexpr (AddResidual)
                     gate = 2.f * float(bf16(sigmoid(float(inject[base / 2048]) * .25f)));
+                // Each lane's four adjacent values are loaded and stored as one vector.
+                using Vec = sycl::vec<bf16,4>;
                 float sum[4] = {};
                 for (size_t i = lane * 4; i < 2048; i += width * 4) {
+                    const Vec input = *reinterpret_cast<const Vec*>(x + base + i);
+                    Vec delta, next;
+                    if constexpr (AddResidual)
+                        delta = *reinterpret_cast<const Vec*>(value + base / 8192 * 2048 + i);
                     for (size_t j = 0; j < 4; ++j) {
-                        const size_t h = i+j;
-                        float v = float(x[base+h]);
+                        float v = float(input[j]);
                         if constexpr (AddResidual) {
-                            const bf16 product = bf16(float(value[base / 8192 * 2048 + h]) * gate);
-                            const bf16 next = bf16(v + float(product));
-                            combined[base+h] = next;
-                            v = float(next);
+                            const bf16 product = bf16(float(delta[j]) * gate);
+                            next[j] = bf16(v + float(product));
+                            v = float(next[j]);
                         }
                         sum[j] += v * v;
                     }
+                    if constexpr (AddResidual)
+                        *reinterpret_cast<Vec*>(combined + base + i) = next;
                 }
                 float v = ((sum[0] + sum[1]) + sum[2]) + sum[3];
                 partial[lane] = v;
@@ -235,10 +259,12 @@ static int hc_norm(sycl::queue *q, const bf16 *x, const bf16 *weight, bf16 *out,
                 const float inv = partial[0];
                 const bf16 *src = AddResidual ? combined : x;
                 for (size_t i = lane*4; i < 2048; i += width*4) {
-                    for (size_t j = 0; j < 4; ++j) {
-                        size_t h = base+i+j;
-                        out[h] = bf16((float(src[h]) * inv) * (1.f + float(weight[h % 8192])));
-                    }
+                    const Vec held = *reinterpret_cast<const Vec*>(src + base + i);
+                    const Vec w = *reinterpret_cast<const Vec*>(weight + (base + i) % 8192);
+                    Vec normalized;
+                    for (size_t j = 0; j < 4; ++j)
+                        normalized[j] = bf16((float(held[j]) * inv) * (1.f + float(w[j])));
+                    *reinterpret_cast<Vec*>(out + base + i) = normalized;
                 }
             });
         });
@@ -695,48 +721,80 @@ extern "C" int qwen4_short_attention_output(sycl::queue *q, const bf16 *dots, co
 extern "C" int qwen4_hc_projection(sycl::queue *q, const bf16 *x, const bf16 *weight,
                                     bf16 *out, const uint16_t *down, const bf16 *silu_lut, bf16 *low,
                                     size_t tokens, char *err, size_t n) {
+    // One group per token reads its input once for all four outputs; each output keeps its
+    // own per-lane sums and group reduction.
     return dispatch([&] {
-        q->parallel_for(sycl::nd_range<1>(tokens * 4 * 256, 256), [=](sycl::nd_item<1> it) {
-            const size_t idx = it.get_group_linear_id(), lane = it.get_local_linear_id();
-            if (idx % 4 == 0) {
-                const size_t at = idx / 4 * 256 + lane;
-                low[at] = silu_lut[down[at]];
+        q->parallel_for(sycl::nd_range<1>(tokens * 256, 256), [=](sycl::nd_item<1> it) {
+            const size_t token = it.get_group_linear_id(), lane = it.get_local_linear_id();
+            const size_t at = token * 256 + lane;
+            low[at] = silu_lut[down[at]];
+            float sum[4] = {};
+            for (size_t i = lane; i < 8192; i += 256) {
+                const float v = float(x[token*8192+i]);
+                for (size_t s = 0; s < 4; ++s)
+                    sum[s] = sycl::fma(v, float(weight[s*8192+i]), sum[s]);
             }
-            float sum = 0.f;
-            for (size_t i = lane; i < 8192; i += 256)
-                sum = sycl::fma(float(x[(idx/4)*8192+i]), float(weight[(idx%4)*8192+i]), sum);
-            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-            if (!lane) out[idx] = bf16(sum);
+            for (size_t s = 0; s < 4; ++s) {
+                const float total = sycl::reduce_over_group(it.get_group(), sum[s], sycl::plus<float>());
+                if (!lane) out[token*4+s] = bf16(total);
+            }
         });
     }, err, n);
 }
 
-// A fresh short prompt has zero history. Write the four inputs needed by
-// the next decode step while computing the causal depthwise convolution.
-extern "C" int qwen4_prompt_conv(sycl::queue *q, const bf16 *input, bf16 *state,
-                                const bf16 *weight, bf16 *out, size_t tokens, char *error, size_t n) {
+// A fresh prompt has zero history. Write the four inputs needed by the next
+// decode step while computing the causal depthwise convolution. Each
+// work-item produces up to 16 contiguous positions in one channel; the
+// multiply-add order per position is the same as one position at a time.
+// stride: elements between input rows (the input may be the leading columns of a wider projection).
+static int prompt_conv(sycl::queue *q, const bf16 *input, bf16 *state, const bf16 *weight, bf16 *out,
+                       size_t tokens, size_t stride, char *error, size_t n) {
+    constexpr size_t channels = 8192, tile = 16;
     return dispatch([&] {
-        q->parallel_for(sycl::range<1>(8192), [=](sycl::id<1> id) {
-            const size_t h = id[0];
-            bf16 history[4] = {};
-            for (size_t t = 0; t < tokens; ++t) {
-                for (size_t i = 0; i < 3; ++i) history[i] = history[i+1];
-                history[3] = input[t*8192+h];
-                float sum = 0;
-                for (size_t i = 0; i < 4; ++i)
-                    sum = sycl::fma(float(history[i]), float(weight[h*4+i]), sum);
-                out[t*8192+h] = bf16(sum);
+        const size_t groups = (tokens + tile - 1) / tile;
+        q->parallel_for(sycl::range<1>(channels * groups), [=](sycl::id<1> id) {
+            const size_t channel = id[0] % channels;
+            const size_t start = id[0] / channels * tile;
+            const size_t end = start + tile < tokens ? start + tile : tokens;
+            auto tap = [&](size_t back) {
+                return start >= back ? float(input[(start-back)*stride+channel]) : 0.f;
+            };
+            float a = tap(3), b = tap(2), c = tap(1);
+            const float w0 = float(weight[channel*4]), w1 = float(weight[channel*4+1]);
+            const float w2 = float(weight[channel*4+2]), w3 = float(weight[channel*4+3]);
+            for (size_t row = start; row < end; ++row) {
+                const float d = float(input[row*stride+channel]);
+                float sum = sycl::fma(a,w0,0.f);
+                sum = sycl::fma(b,w1,sum);
+                sum = sycl::fma(c,w2,sum);
+                sum = sycl::fma(d,w3,sum);
+                out[row*channels+channel] = bf16(sum);
+                a = b;
+                b = c;
+                c = d;
             }
-            for (size_t i = 0; i < 4; ++i) state[h*4+i] = history[i];
+            if (end == tokens)
+                for (size_t i = 0; i < 4; ++i)
+                    state[channel*4+i] = tokens + i >= 4 ? input[(tokens+i-4)*stride+channel] : bf16(0.f);
         });
     }, error, n);
+}
+
+extern "C" int qwen4_prompt_conv(sycl::queue *q, const bf16 *input, bf16 *state,
+                                const bf16 *weight, bf16 *out, size_t tokens, char *error, size_t n) {
+    return prompt_conv(q, input, state, weight, out, tokens, 8192, error, n);
+}
+
+extern "C" int qwen4_prompt_conv_strided(sycl::queue *q, const bf16 *input, bf16 *state,
+        const bf16 *weight, bf16 *out, size_t tokens, size_t stride, char *error, size_t n) {
+    return prompt_conv(q, input, state, weight, out, tokens, stride, error, n);
 }
 
 
 // Continuation reads the three required history taps from the fixed cache.
 // Each work-item produces up to 16 contiguous positions in one channel.
-extern "C" int qwen4_prompt_conv_resume(sycl::queue *queue, const bf16 *input, const bf16 *history,
-        const bf16 *weight, bf16 *out, size_t tokens, char *error, size_t bytes) {
+static int prompt_conv_resume(sycl::queue *queue, const bf16 *input, const bf16 *history,
+        const bf16 *weight, bf16 *out, size_t tokens, size_t stride, char *error, size_t bytes) {
     constexpr size_t channels = 8192, tile = 16;
     return dispatch([&] {
         const size_t groups = (tokens + tile - 1) / tile;
@@ -744,13 +802,13 @@ extern "C" int qwen4_prompt_conv_resume(sycl::queue *queue, const bf16 *input, c
             const size_t channel = id[0] % channels;
             const size_t start = id[0] / channels * tile;
             const size_t end = start + tile < tokens ? start + tile : tokens;
-            float a = start ? float(input[(start-3)*channels+channel]) : float(history[channel*4+1]);
-            float b = start ? float(input[(start-2)*channels+channel]) : float(history[channel*4+2]);
-            float c = start ? float(input[(start-1)*channels+channel]) : float(history[channel*4+3]);
+            float a = start ? float(input[(start-3)*stride+channel]) : float(history[channel*4+1]);
+            float b = start ? float(input[(start-2)*stride+channel]) : float(history[channel*4+2]);
+            float c = start ? float(input[(start-1)*stride+channel]) : float(history[channel*4+3]);
             const float w0 = float(weight[channel*4]), w1 = float(weight[channel*4+1]);
             const float w2 = float(weight[channel*4+2]), w3 = float(weight[channel*4+3]);
             for (size_t row = start; row < end; ++row) {
-                const float d = float(input[row*channels+channel]);
+                const float d = float(input[row*stride+channel]);
                 float sum = sycl::fma(a,w0,0.f);
                 sum = sycl::fma(b,w1,sum);
                 sum = sycl::fma(c,w2,sum);
@@ -762,6 +820,16 @@ extern "C" int qwen4_prompt_conv_resume(sycl::queue *queue, const bf16 *input, c
             }
         });
     }, error, bytes);
+}
+
+extern "C" int qwen4_prompt_conv_resume(sycl::queue *queue, const bf16 *input, const bf16 *history,
+        const bf16 *weight, bf16 *out, size_t tokens, char *error, size_t bytes) {
+    return prompt_conv_resume(queue, input, history, weight, out, tokens, 8192, error, bytes);
+}
+
+extern "C" int qwen4_prompt_conv_resume_strided(sycl::queue *queue, const bf16 *input, const bf16 *history,
+        const bf16 *weight, bf16 *out, size_t tokens, size_t stride, char *error, size_t bytes) {
+    return prompt_conv_resume(queue, input, history, weight, out, tokens, stride, error, bytes);
 }
 
 // Form both outputs and the committed FP32 state for a zero-state two-row chunk.

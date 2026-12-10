@@ -201,7 +201,16 @@ class BatchedDecode:
 
 
 class BatchWorker:
-    """Collect ready decode steps while first-token work keeps the normal GPU queue."""
+    """Collect ready decode steps while first-token work keeps the normal GPU queue.
+
+    Sessions that decode through the worker are split into fixed groups of four, in the
+    order they started decoding (the last group takes the rest). A group runs when all its
+    members have their next step queued, so the rosters, and the captured graphs, stay
+    the same from step to step; the groups change only when a session starts or stops
+    decoding. A member that is late by more than ``roster_wait`` seconds (its client reads
+    slowly, say) does not hold the others: what is queued then runs, up to four steps."""
+    roster_wait = 0.005
+
     def __init__(self, engine):
         self.engine = engine
         self.condition = Condition()
@@ -209,6 +218,8 @@ class BatchWorker:
         self.prefills = deque()
         self.prefill_next = True
         self.active = 0
+        self.decoders = []
+        self.groups = {}
         self.closed = False
         self.graphs = OrderedDict()
         self.thread = Thread(target=self._serve,name="kiloarc-decode",daemon=True)
@@ -225,6 +236,42 @@ class BatchWorker:
             with self.condition:
                 self.active -= 1
                 self.condition.notify_all()
+
+    @contextmanager
+    def decoding(self, session):
+        """Register ``session`` as decoding through the worker until the block ends."""
+        with self.condition:
+            self.decoders.append(session)
+            self._regroup()
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.decoders.remove(session)
+                self._regroup()
+
+    def _regroup(self):
+        # Fours in the order the sessions started decoding: fuller rosters cost less per row
+        # (4+1 rows take less time than 3+2), and requests prefilled together decode together.
+        self.groups = {id(session): index//4 for index, session in enumerate(self.decoders)}
+        self.condition.notify_all()
+
+    def _roster(self):
+        """The queued steps of the first group (in queue order) whose members are all queued."""
+        queued = {id(task[0]) for task in self.pending}
+        seen = set()
+        for task in self.pending:
+            group = self.groups.get(id(task[0]))
+            if group is None:
+                # Not registered: it runs on its own, now.
+                return [task]
+            if group in seen:
+                continue
+            seen.add(group)
+            members = [key for key, value in self.groups.items() if value == group]
+            if all(key in queued for key in members):
+                return [t for t in self.pending if self.groups.get(id(t[0])) == group]
+        return None
 
     def step(self, session, token, uniform=None):
         """Queue one decode step; ``uniform`` is the request's random draw when it samples."""
@@ -272,12 +319,20 @@ class BatchWorker:
                     self.condition.wait_for(lambda: self.closed or len(self.prefills)>=4,timeout=.003)
                 count = min(4,len(self.prefills))
                 return True,[self.prefills.popleft() for _ in range(count)]
-            if not self.closed and self.active>=2:
-                desired = min(self.active,4)
-                self.condition.wait_for(
-                    lambda: self.closed or self.active<desired or len(self.pending)>=desired,timeout=.0006)
-            count = min(len(self.pending),4)
-            return False,[self.pending.popleft() for _ in range(count)]
+            deadline = perf_counter()+self.roster_wait
+            roster = self._roster()
+            while roster is None and not self.closed and not self.prefills:
+                remaining = deadline-perf_counter()
+                if remaining <= 0:
+                    break
+                self.condition.wait(remaining)
+                roster = self._roster()
+            if roster is None:
+                count = min(len(self.pending),4)
+                return False,[self.pending.popleft() for _ in range(count)]
+            for task in roster:
+                self.pending.remove(task)
+            return False,roster
 
     def _execute_prefill(self, tasks):
         inputs,results = zip(*tasks,strict=True)

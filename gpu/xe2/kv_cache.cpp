@@ -83,7 +83,7 @@ extern "C" int qwen4_qsa_live_gather_rows(sycl::queue *q, const uint8_t *keys, c
         size_t rows, size_t context, size_t pitch, int format, char *error, size_t bytes) {
     return submit([&] {
         check_format(format);
-        if ((rows != 1 && rows != 2) || !pitch || !context)
+        if (!rows || rows > 4 || !pitch || !context)
             throw std::invalid_argument("invalid quantized QSA gather dimensions");
         constexpr size_t heads = 2;
         const size_t row_bytes = kv::row_bytes(format);

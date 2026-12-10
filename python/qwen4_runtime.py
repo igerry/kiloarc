@@ -23,6 +23,7 @@ from qwen4_static import ShortDecode, StagedInputs, deterministic_prefill_mode, 
 from qwen4_slice import PROMPT
 
 
+# The MTP warm-up prompt needs this much context; requests use MTP at any length.
 MTP_MIN_TOKENS = 64
 MTP_LONG_RESERVED_BYTES = 24 * 2**30
 # Measured on the B70 with the speed preset (32K, 128K and 256K requests): device
@@ -211,7 +212,7 @@ class ShortTextGraph:
 class TextEngine:
     """Read-only model resources shared by independently owned request caches."""
     def __init__(self, checkpoint, model, head, ops, screen_head, *, deterministic=True, context=2048,
-                 sparse_chunk=512, mtp_kernel=None, mtp_drafts=3, short_graphs=False):
+                 sparse_chunk=8192, mtp_kernel=None, mtp_drafts=3, short_graphs=False):
         self.source, self.model, self.head, self.ops = checkpoint, model, head, ops
         self.screen_head = screen_head
         self.device = model.rotary_emb.inv_freq.device
@@ -233,6 +234,9 @@ class TextEngine:
         self.capacity = context
         self.sparse = context > self.dense_budget
         self.defer_index = self.sparse and getattr(ops, "prepare_remember", None) is not None
+        # Prompt chunks past the dense budget. The native sparse prompt kernels take at most 1,024 rows;
+        # ChunkPrefill runs them in pieces of that size. 8,192-row chunks dequantize the W8 weights a quarter as often
+        # as 2,048-row ones (5% faster at 22K tokens on the B70, 4% at 128K, same peak memory).
         self.sparse_chunk = sparse_chunk
         self.shared = None
         self.short_prompt_keys = None
@@ -343,7 +347,8 @@ class TextEngine:
             packed = self.packed_prompt
         kv_slots = self.capacity if decode_kv is not None else position+len(ids)
         continuation = ChunkPrefill(self.model,self.ops,self.capacity,cache=cache,position=position,allow_sparse=True,
-                                    fixed_kv=buffers,kv_slots=kv_slots,packed_kv=packed)
+                                    fixed_kv=buffers,kv_slots=kv_slots,packed_kv=packed,
+                                    packed_slots=position+len(ids))
         embedded = None if visual is None or position else self._vision.embed(visual)
         positions = None if visual is None else visual.positions.to(self.device)
         with deterministic_prefill_mode(self.deterministic):
@@ -478,6 +483,7 @@ class TextSession:
         self.controls, self.control_features, self.control_buffers = None, Features(), None
         self.spare_uniforms = deque()
         self.mtp_resume = self.pending_residual = None
+        self.mtp_room = 0
         self.token_logprobs = []
 
     def invalidate(self):
@@ -508,6 +514,7 @@ class TextSession:
                          and self.defer_index == defer_index and self.use_dense_av == (not mtp))
         attention = self.run.attention if reuse_buffers else None
         decode_kv = None
+        claimed = False
         short = False
         if reused == len(ids):
             cache = self.run.cache if reuse_buffers else self._cache_prefix(reused)
@@ -529,13 +536,18 @@ class TextSession:
         elif mtp:
             # Warm the shared decoder before capturing this request's rows.
             engine.prepare()
-            draft = engine.speculative_decoder().draft_prefill(ids, slots) if len(ids)<=2048 else None
+            # The draft's K/V follow each prefill chunk, so no copy of the target's residual
+            # rows outlives the prefill.
+            draft = engine.speculative_decoder().draft_prefill(ids, slots)
             residual, offset = None, 0
             if (engine.sparse and attention is None and len(ids)>engine.dense_budget
                     and getattr(engine.ops,"sparse_prompt_strided",None) is not None):
                 # Allocate the full decode KV during prefill, so decode can
-                # take ownership without retaining a second full prefix.
-                decode_kv = {}
+                # take ownership without retaining a second full prefix. The K/V of an
+                # ended long MTP request are reused, with their verification graph.
+                decode_kv = engine.speculative_decoder().claim_decoder_kv(self, engine.capacity)
+                claimed = decode_kv is not None
+                decode_kv = decode_kv or {}
 
             def capture(_module, inputs):
                 nonlocal residual, offset
@@ -576,6 +588,8 @@ class TextSession:
         else:
             self._new_decode(cache, capacity, slots, delta, defer_index=defer_index,
                              use_dense_av=not mtp,decode_kv=decode_kv)
+            if claimed:
+                engine.speculative_decoder().hold_decoder_kv(self.run, self)
             self.uniform = torch.empty(1, dtype=torch.float32, device=engine.device)
         if engine.sparse:
             # The decoder owns K/V after prefill. Keep length-limited views in
@@ -586,6 +600,10 @@ class TextSession:
             if short:
                 # The verification graphs read the prompt's index from the cache.
                 self._cache_prefix(len(ids))
+                if self.mtp_seed is not None:
+                    # Reused decode buffers keep their own cache: the prefill's
+                    # cache was copied into it and has no exported index.
+                    self.mtp_seed = (self.run.cache, *self.mtp_seed[1:])
         self.cached, self.sampling, self.visual_id = ids.copy(), sampling, visual_id
         self.control_features = self.features
         self.rope_delta = delta
@@ -748,7 +766,7 @@ class TextSession:
     def _next(self, token, remaining, sampling, rng, worker):
         engine = self.engine
         if (self.mtp_resume is not None and self.speculation is None and engine.active_requests<=1
-                and remaining>=engine.mtp_drafts+1):
+                and remaining+self.mtp_room>=engine.mtp_drafts+1):
             # Alone again after concurrent requests: continue speculating from here.
             with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
                 started = perf_counter()
@@ -767,11 +785,10 @@ class TextSession:
                     self.mtp_stop = "concurrent"
                     if self.speculation is not None:
                         suspended = engine.speculative_decoder().suspend(self.speculation)
-                elif remaining<engine.mtp_drafts+1:
-                    # A step can return every draft and the target's next token.
-                    self.mtp_stop = "length"
-                elif self.speculation is not None and self.speculation.low_acceptance:
-                    self.mtp_stop = "low_acceptance"
+                elif remaining+self.mtp_room<engine.mtp_drafts+1:
+                    # Only when the request fills the whole context: no slots are left
+                    # for the draft rows of another verification step.
+                    self.mtp_stop = "capacity"
                 else:
                     if self.speculation is None:
                         started = perf_counter()
@@ -779,7 +796,7 @@ class TextSession:
                         self.speculation = engine.speculative_decoder().request(
                             self.run,cache,self.cached,residual,token,prefilled=prefilled,
                             sampling=sampling,rng=rng,small_sampler=engine.small_sampler,
-                            rope_delta=self.rope_delta)
+                            rope_delta=self.rope_delta,owner=self)
                         self.mtp_setup_s += perf_counter()-started
                         self.mtp_seed = None
                     if self.speculation is not None:
@@ -831,7 +848,6 @@ class TextSession:
             raise ValueError(f"prompt plus generated context exceeds {engine.capacity} tokens")
         if sampling.top_k > engine.model.config.vocab_size:
             raise ValueError("top-k exceeds the checkpoint vocabulary")
-        slots = min(engine.capacity, ((len(ids)+limit-1+63)//64)*64)
         if controls is not None and not controls.features.active:
             controls = None
         self.controls = controls
@@ -849,7 +865,14 @@ class TextSession:
         self.spare_uniforms = deque()
         self.mtp_resume = self.pending_residual = None
         mtp = (engine.mtp_kernel is not None and not retained
-               and limit >= MTP_MIN_TOKENS and engine.active_requests<=1 and controls is None)
+               and engine.active_requests<=1 and controls is None)
+        # With MTP the last verification step may write its draft rows past the
+        # generation limit (they are dropped at the end): keep room for them. The
+        # slot count does not change the output (attention depends only on the
+        # causal length).
+        need = len(ids)+limit-1+(engine.mtp_drafts if mtp else 0)
+        slots = min(engine.capacity, ((need+63)//64)*64)
+        self.mtp_room = slots-(len(ids)+limit-1)
         stop_reason = "length"
         started = perf_counter()
         prefill_batch_size = 1
@@ -894,6 +917,10 @@ class TextSession:
                 worker = engine.batch_worker
         decode_started = perf_counter()
         pending = deque([token])
+        decoding = ExitStack()
+        if worker is not None:
+            # The worker groups the sessions that decode through it into fixed rosters.
+            decoding.enter_context(worker.decoding(self))
         try:
             for i in range(limit):
                 if not pending:
@@ -927,6 +954,7 @@ class TextSession:
                 if piece:
                     yield piece
         finally:
+            decoding.close()
             if self.speculation is not None:
                 # Without MTP the session holds the prompt and every returned token but the
                 # last; after EOS, which is not returned, also the last. A verification step
