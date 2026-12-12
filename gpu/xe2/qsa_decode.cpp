@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "kv_format.hpp"
+
 using bf16 = sycl::ext::oneapi::bfloat16;
 namespace es = sycl::ext::intel::esimd;
 
@@ -329,6 +331,53 @@ static void invariant_scores(sycl::queue &q, const bf16 *query, const bf16 *keys
         });
 }
 
+// invariant_scores reading each selected key straight from the K/V cache (BF16 when
+// format < 0, else quantized rows of kv_format.hpp) through the row's selection
+// indices, instead of from a gathered copy. The key values are those the gather
+// would have written, so every score is the same.
+static void cached_scores(sycl::queue &q, const bf16 *query, const void *cache, const int64_t *indices,
+        const int64_t *last, bf16 *scores, size_t rows, size_t slots, size_t pitch, size_t context,
+        int format, float scale) {
+    constexpr unsigned dim=256, kv_heads=2, heads_per_kv=8, subgroup=16, keys_per_group=16;
+    const unsigned blocks=(slots+keys_per_group-1)/keys_per_group;
+    const size_t row_bytes=format<0 ? dim*sizeof(bf16) : kv::row_bytes(format);
+    q.parallel_for(sycl::nd_range<1>(rows*kv_heads*blocks*subgroup*keys_per_group,subgroup*keys_per_group),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(subgroup)]] {
+            const unsigned job=it.get_group_linear_id(), local=it.get_local_linear_id();
+            const unsigned row=job/(kv_heads*blocks), kv=(job/blocks)%kv_heads;
+            const unsigned key=(job%blocks)*keys_per_group+local/subgroup;
+            const unsigned lane=local%subgroup;
+            const unsigned length=sycl::min(size_t(last[row]+1), slots);
+            const bf16 *row_query=query+size_t(row)*kv_heads*heads_per_kv*dim;
+            bf16 *row_scores=scores+size_t(row)*kv_heads*heads_per_kv*slots;
+            float sums[heads_per_kv];
+            #pragma unroll
+            for (unsigned h=0;h<heads_per_kv;++h) sums[h]=0.f;
+            if (key<length) {
+                const uint8_t *source=static_cast<const uint8_t *>(cache)
+                    +(kv*context+size_t(indices[size_t(row)*pitch+key]))*row_bytes;
+                sycl::vec<bf16,16> bv;
+                if (format<0) bv=*reinterpret_cast<const sycl::vec<bf16,16> *>(source+lane*16*sizeof(bf16));
+                else bv=kv::load_chunk(source,lane,format);
+                #pragma unroll
+                for (unsigned h=0;h<heads_per_kv;++h) {
+                    const bf16 *a=row_query+(kv*heads_per_kv+h)*dim+lane*16;
+                    auto av=*reinterpret_cast<const sycl::vec<bf16,16> *>(a);
+                    float sum=0.f;
+                    #pragma unroll
+                    for (unsigned i=0;i<16;++i) sum=sycl::fma(float(av[i]),float(bv[i]),sum);
+                    sums[h]=sum;
+                }
+            }
+            #pragma unroll
+            for (unsigned h=0;h<heads_per_kv;++h) {
+                const float sum=sycl::reduce_over_group(it.get_sub_group(),sums[h],sycl::plus<float>());
+                if (lane==0 && key<length)
+                    row_scores[(kv*heads_per_kv+h)*slots+key]=bf16(float(bf16(sum))*scale);
+            }
+        });
+}
+
 // One-row decode QSA whose arithmetic depends only on the causal length.
 // The softmax and value sums run over the reachable keys only, so a request's
 // output does not change with its generation limit.
@@ -404,4 +453,45 @@ extern "C" int qwen4_invariant_qsa_shared_n(sycl::queue *q, const bf16 *query, c
         float scale, char *error, size_t bytes) {
     return invariant_qsa_rows<false>(q,query,keys,values,gate,lut,last,scores,out,probabilities,
                                      rows,slots,capacity,scale,error,bytes);
+}
+
+// Sparse decode of one to four rows with the keys read from the K/V cache through the
+// selection indices (cached_scores) and the values from the gather: the same arithmetic
+// as qwen4_invariant_qsa (one row) and qwen4_invariant_qsa_n (two to four).
+extern "C" int qwen4_invariant_qsa_cached(sycl::queue *q, const bf16 *query, const void *cache,
+        const int64_t *indices, const bf16 *values, const uint16_t *gate, const bf16 *lut, const int64_t *last,
+        bf16 *scores, bf16 *out, bf16 *probabilities, size_t rows, size_t slots, size_t capacity,
+        size_t context, int format, float scale, char *error, size_t bytes) {
+    try {
+        if (!slots || slots>2051 || slots>capacity)
+            throw std::invalid_argument("invariant QSA needs 1–2051 reachable slots");
+        if (format>=0 && !kv::valid(format))
+            throw std::invalid_argument("unknown KV cache format");
+        if (!q->has_property<sycl::property::queue::in_order>())
+            throw std::runtime_error("invariant QSA needs an ordered queue");
+        if (rows<1 || rows>4) throw std::invalid_argument("invariant QSA takes one to four rows");
+        cached_scores(*q,query,cache,indices,last,scores,rows,slots,capacity,context,format,scale);
+        const bool block_loads=q->get_device().get_info<sycl::ext::intel::esimd::info::device::has_2d_block_io_support>();
+        switch (rows) {
+        case 1:
+            if (block_loads) weighted<1,true,false,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            else weighted<1,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            break;
+        case 2:
+            if (block_loads) weighted<2,true,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            else weighted<2,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            break;
+        case 3:
+            if (block_loads) weighted<3,true,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            else weighted<3,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            break;
+        default:
+            if (block_loads) weighted<4,true,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+            else weighted<4,true,true>(*q,scores,values,gate,lut,last,probabilities,out,slots,capacity,scale);
+        }
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(error,bytes,"%s",ex.what());
+        return 1;
+    }
 }

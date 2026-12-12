@@ -35,18 +35,28 @@ Parameters the server cannot honour return an OpenAI-style error with code `unsu
 - A request without `max_tokens` may use all of the context left after its prompt (`--context`).
 - With `json_schema` or a `strict` tool, the output is constrained to the schema while it is generated.
 
+## Prefix reuse
+
+When a request begins with the same tokens as an earlier one (the next turn of a chat, the next step of an agent, a retry with a changed ending), the server continues from what it already computed instead of prefilling the whole prompt again. Nothing has to be set, and the output is the same as without reuse. `usage.prompt_tokens_details.cached_tokens` shows how many tokens were reused.
+
+- The server keeps the state of a prompt at checkpoints: one at 2,048 tokens and then every 8,192. A request continues from the last checkpoint inside the part it shares with the earlier prompt, so up to 8,191 shared tokens are computed again, and prompts under 2,048 tokens are not kept. Measured on a B70: the next turn of a 25,000-token conversation gets its first token after 1.8 s instead of 6.0 s, of a 127,000-token conversation after 1.2 s instead of 33 s.
+- The two most recent conversations are kept. With `--mtp`, a new long conversation replaces the one kept before. A kept conversation is dropped when a request needs its GPU memory.
+- A prompt with images is reused only by a request with the same images. With `n` above 1, only the first choice takes part.
+
 ## Extensions
 
 These fields are not in the OpenAI API; standard clients pass them with `extra_body`.
 
-- `session_id` (Chat Completions): keeps the conversation's cache on the GPU between requests with the same ID, so the next turn prefills only its new tokens. `usage.prompt_tokens_details.cached_tokens` shows how many were reused. The server keeps as many sessions as `--max-num-seqs`; the least recently used one is dropped when a new one arrives.
+- `session_id` (Chat Completions): keeps the conversation's cache on the GPU between requests with the same ID, including the answer just generated, so the next turn prefills only its new tokens. Without it, prefix reuse (above) still applies. `usage.prompt_tokens_details.cached_tokens` shows how many were reused. The server keeps as many sessions as `--max-num-seqs`; the least recently used one is dropped when a new one arrives.
 - `top_k`: sampling filter, as on the command line.
 - `chat_template_kwargs: {"enable_thinking": true}`: the same as setting `reasoning_effort`.
-- Every response carries a `kiloarc` object with timing per choice: `prefill_s`, `decode_s`, `reused_tokens`, `batched_steps` and, with `--mtp`, `mtp_verified` and `mtp_accepted`.
+- Every response carries a `kiloarc` object with timing per choice: `prefill_s`, `decode_s`, `reused_tokens`, `batched_steps` and, with `--mtp`, `mtp_verified`, `mtp_accepted` and `mtp_resumes`.
 
 ## Concurrency
 
-Up to `--max-num-seqs` requests (default 8) run at once; later ones wait in a queue rather than being refused. Running requests share decode steps. This never changes a request's output: greedy and fixed-seed sampled requests give the same text alone and together. Requests with `logit_bias`, penalties, JSON constraints or log-probabilities run their own decode steps.
+Up to `--max-num-seqs` requests (default 4) run at once; later ones wait in a queue rather than being refused. Running requests share decode steps. This never changes a request's output: greedy and fixed-seed sampled requests give the same text alone and together. Requests with `logit_bias`, penalties, JSON constraints or log-probabilities run their own decode steps.
+
+A request longer than 2,048 tokens reserves attention cache for the whole `--context`. When it does not fit in GPU memory beside the running requests, it waits for one of them to finish. With `--mtp`, requests that generate together do so without MTP; a request continues with MTP when it is the only one left.
 
 ## Errors
 

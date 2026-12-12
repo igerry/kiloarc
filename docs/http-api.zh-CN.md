@@ -35,18 +35,28 @@
 - 请求没给 `max_tokens` 时，最多可以用完提示词之后剩下的全部上下文（`--context`）。
 - 使用 `json_schema` 或 `strict` 工具时，输出在生成过程中就被约束为符合 schema。
 
+## 前缀复用
+
+新请求的开头和之前某个请求相同时（对话的下一轮、agent 的下一步、只改了结尾的重试），服务接着已经算好的部分往下算，不把整个提示词重新预填充一遍。不需要设置任何字段，输出和不复用时相同。`usage.prompt_tokens_details.cached_tokens` 显示复用了多少 token。
+
+- 服务在固定位置保存提示词的状态：2,048 token 处一个，之后每 8,192 个一个。新请求从它和旧提示词相同的那一段里最后一个保存点接着算，所以相同部分最多有 8,191 个 token 要重算；不到 2,048 token 的提示词不保留。B70 上实测：2.5 万 token 的对话，下一轮 1.8 秒出第一个 token，不复用要 6.0 秒；12.7 万 token 的对话是 1.2 秒，不复用要 33 秒。
+- 保留最近的两段对话。开了 `--mtp` 时，新的长对话会替换之前保留的那段。有请求需要显存时，保留的对话会被丢掉。
+- 带图片的提示词，只有图片相同的请求才能复用。`n` 大于 1 时只有第一个回答参与。
+
 ## 扩展字段
 
 下面这些字段不在 OpenAI 接口里，标准客户端用 `extra_body` 传。
 
-- `session_id`（Chat Completions）：ID 相同的请求之间，把对话的缓存留在显存里，下一轮只需预填充新增的 token。`usage.prompt_tokens_details.cached_tokens` 显示复用了多少。服务保留的会话数等于 `--max-num-seqs`，新会话到来时丢掉最久没用的那个。
+- `session_id`（Chat Completions）：ID 相同的请求之间，把对话的缓存留在显存里，包括刚生成的回答，下一轮只需预填充新增的 token。不带它时，上面的前缀复用照样生效。`usage.prompt_tokens_details.cached_tokens` 显示复用了多少。服务保留的会话数等于 `--max-num-seqs`，新会话到来时丢掉最久没用的那个。
 - `top_k`：采样筛选，和命令行相同。
 - `chat_template_kwargs: {"enable_thinking": true}`：等同于设置 `reasoning_effort`。
-- 每个响应都带一个 `kiloarc` 对象，给出每个回答的耗时：`prefill_s`、`decode_s`、`reused_tokens`、`batched_steps`，开了 `--mtp` 时还有 `mtp_verified` 和 `mtp_accepted`。
+- 每个响应都带一个 `kiloarc` 对象，给出每个回答的耗时：`prefill_s`、`decode_s`、`reused_tokens`、`batched_steps`，开了 `--mtp` 时还有 `mtp_verified`、`mtp_accepted` 和 `mtp_resumes`。
 
 ## 并发
 
-最多同时处理 `--max-num-seqs` 个请求（默认 8），其余的排队等待，不会被拒绝。进行中的请求合在一起解码。合批不会改变任何请求的输出：贪心和固定种子的采样请求，单独跑和一起跑的结果相同。带 `logit_bias`、重复惩罚、JSON 约束或 log-probabilities 的请求单独解码。
+最多同时处理 `--max-num-seqs` 个请求（默认 4），其余的排队等待，不会被拒绝。进行中的请求合在一起解码。合批不会改变任何请求的输出：贪心和固定种子的采样请求，单独跑和一起跑的结果相同。带 `logit_bias`、重复惩罚、JSON 约束或 log-probabilities 的请求单独解码。
+
+超过 2,048 token 的请求要为整个 `--context` 预留注意力缓存。它和进行中的请求一起放不进显存时，会等其中一个结束。开了 `--mtp` 时，一起生成的请求不用 MTP；只剩一个请求时，它接着用 MTP。
 
 ## 错误
 

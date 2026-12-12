@@ -19,22 +19,22 @@ KiloArc 是专为 Intel Arc Pro B70 运行 Qwen 大模型而设计的专用推�
 
 | | KiloArc | llama.cpp（Vulkan），相同权重 |
 |---|---:|---:|
-| 生成速度 | **137–140 token/s** | 55 token/s |
-| 预填充速度（512 token 的提示词） | **2,663 token/s** | 1,073 token/s |
+| 生成速度 | **140–143 token/s** | 55 token/s |
+| 预填充速度（512 token 的提示词） | **3,679 token/s** | 1,073 token/s |
 
-自带 **OpenAI 兼容的服务**（对话、补全和 Responses 接口，流式输出、工具调用、JSON 输出、思考模式），支持多人同时使用、多轮会话、图片输入，以及可选的多 token 预测（`--mtp`，生成代码最多快到 1.6 倍，输出不变）。
+自带 **OpenAI 兼容的服务**（对话、补全和 Responses 接口，流式输出、工具调用、JSON 输出、思考模式），支持多人同时使用、对话的前几轮不重复计算、图片输入，以及可选的多 token 预测（`--mtp`，生成代码最多快到 1.7 倍，输出不变）。
 
 ## 多 token 预测（`--mtp`）
 
-开 `--mtp` 后每步先猜几个 token，再一次核对，输出和不开时完全相同。好猜的文本（比如代码）快得多；猜不中时 MTP 会自己关掉，速度和不开基本一样。
+开 `--mtp` 后每步先猜几个 token，再一次核对，输出和不开时完全相同。好猜的文本（比如代码）快得多；常猜不中的文本（比如中文文章）提升很小。
 
 | 生成速度，token/s | 不开 | `--mtp 1` | `--mtp 2` | `--mtp 3`（默认） |
 |---|---:|---:|---:|---:|
-| 代码 | 135.8 | 178.2 | 198.9 | **222.0** |
-| 英文文章 | 135.5 | 135.6 | 135.6 | 135.2 |
-| 中文文章 | 134.8 | 135.3 | 134.6 | 133.2 |
+| 代码 | 140.6 | 189.6 | 217.3 | **245.4** |
+| 英文文章 | 140.4 | 177.5 | 196.5 | **204.1** |
+| 中文文章 | 139.4 | 155.3 | 155.9 | **142.6** |
 
-提示词越长，收益越小：4,096 token 时代码从 98.0 提到 127.9 token/s，英文文章从 97.9 提到 104.3；16,384 token 时 MTP 会自己关掉，仍比不开慢 4–5%。几个请求一起生成时 MTP 暂停。测法：官方 FP8 权重，贪心生成 256 token，五次请求取后四次的中位数。
+提示词越长，收益越小：用 `--mtp 3`，4,096 token 时代码从 129.1 提到 221.6 token/s，英文文章从 129.1 提到 173.4；16,384 token 时分别从 126.8 提到 145.0、从 126.7 提到 160.3；总结一篇 12.8 万 token 的文档时从 120.1 提到 142.9。提示词很长、又总是猜不中的文本，开 MTP 不会更快，还可能略慢。几个请求一起生成时 MTP 暂停，只剩一个请求时接着用。测法：官方 FP8 权重，贪心生成 256 token，五次请求取后四次的中位数。
 
 ## 为什么更快
 
@@ -98,17 +98,17 @@ print(reply.choices[0].message.content)
 <details>
 <summary><b>更多选项</b></summary>
 
-- `--context 131072`：单个请求最长多少 token（提示词加回答，默认 2,048）。启动日志会打印按你的显存最多能设到多少，B70 约 16 万。
-- `--kv-cache-dtype fp8` 或 `nvfp4`：注意力缓存用 8 位或 4 位存，不用 16 位（名称与 vLLM 一致；Qwen4 训练时就针对 NVFP4 做过适配）。B70 上单个请求最长可到约 29 万（fp8）或 50 万（nvfp4）token。生成速度基本不变，长提示词的预填充最多慢 9%。回答会有细微变化：在 30 篇 1,024 token 的文档上，平均损失分别升高 0.4%（fp8）和 0.6%（nvfp4）。
-- `--max-num-seqs 4`：同时处理多少个 HTTP 请求（默认 8），其余的排队等待。每个进行中的请求都要占一份上下文显存。
+- `--context 131072`：单个请求最长多少 token（提示词加回答，默认 2,048）。启动日志会打印按你的显存最多能设到多少，B70 约 18.7 万。
+- `--kv-cache-dtype fp8` 或 `nvfp4`：注意力缓存用 8 位或 4 位存，不用 16 位（名称与 vLLM 一致；Qwen4 训练时就针对 NVFP4 做过适配）。B70 上单个请求最长可到约 31.8 万（fp8）或 50.9 万（nvfp4）token。生成速度基本不变，12.8 万 token 提示词的预填充慢 12%（fp8）或 16%（nvfp4）。回答会有细微变化：在 30 篇 1,024 token 的文档上，平均损失分别升高 0.4%（fp8）和 0.6%（nvfp4）。
+- `--max-num-seqs 2`：同时处理多少个 HTTP 请求（默认 4），其余的排队等待；长请求和进行中的请求一起放不进显存时，也会等待。
 - `--api-key KEY`：每个请求都要带 `Authorization: Bearer KEY`。
 - `--reasoning-effort high`：默认先思考再回答。请求里也可以设 `reasoning_effort`，思考内容放在 `reasoning_content` 里返回。
-- `--mtp [N]`：生成更快，输出和不加时相同（贪心，或采样时用同一个种子）；每步猜 `N`（1 到 3，默认 3）个 token，代码这类好猜的文本受益最大。提示词很长时（16K token）可能慢几个百分点。
+- `--mtp [N]`：生成更快，输出和不加时相同（贪心，或采样时用同一个种子）；每步猜 `N`（1 到 3，默认 3）个 token，代码这类好猜的文本受益最大。提示词很长时收益变小，总是猜不中的文本还可能略慢。MTP 自己也占显存，所以开了之后单个请求能到的长度变短：B70 上约 14.5 万 token（fp8 约 23.9 万，nvfp4 约 36 万）。
 - `--temperature 0.7 --seed 1`：采样生成，而不是贪心。
 - `--image photo.jpg`：针对一张图片提问（配合 `--chat --text '...'`）。
 - `kiloarc --help` 列出全部选项。
 
-服务实现了 `/v1/chat/completions`、`/v1/completions`、`/v1/responses` 和 `/v1/models`，包括流式输出、`n`、`stop`、`seed`、`logprobs`、`logit_bias`、重复惩罚、工具调用和 `tool_choice`、带 JSON schema 的 `response_format`、以链接或 data URI 传图片，以及 `previous_response_id`。不支持的参数会返回 OpenAI 格式的错误。请求里带 `session_id` 可以在多次请求之间保留对话的缓存。
+服务实现了 `/v1/chat/completions`、`/v1/completions`、`/v1/responses` 和 `/v1/models`，包括流式输出、`n`、`stop`、`seed`、`logprobs`、`logit_bias`、重复惩罚、工具调用和 `tool_choice`、带 JSON schema 的 `response_format`、以链接或 data URI 传图片，以及 `previous_response_id`。不支持的参数会返回 OpenAI 格式的错误。新请求的开头和之前某个请求相同时（比如对话的下一轮），服务直接复用这一段，不再重算，并在 `usage` 里用 `cached_tokens` 报告。
 
 </details>
 
@@ -118,21 +118,22 @@ print(reply.choices[0].message.content)
 
 | 权重 | 下载大小 | 生成速度，token/s | 单个请求最长，tokens |
 |---|---:|---:|---:|
-| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)（默认） | 60 GB | 137.6 | 162,816 |
-| [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) | 46 GB | 137.5 | 162,816 |
-| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | 135.7 | 160,768 |
-| [intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) | 47 GB | 135.4 | 162,816 |
-| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 67 GB | 137.2 | 162,816 |
+| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)（默认） | 60 GB | 143.3 | 187,392 |
+| [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) | 46 GB | 143.1 | 187,392 |
+| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | 141.4 | 187,392 |
+| [intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) | 47 GB | 142.0 | 187,392 |
+| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 67 GB | 143.3 | 187,392 |
 
 Qwen 官方的 BF16 版 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 也能运行：它的专家层在加载时动态量化成 4 位，做法和 FP8 版相同。不建议用它：下载 121 GB，是 FP8 版的两倍，而实际运行的同样是 4 位的模型。
 
-`kiloarc-check` 带有表中五份权重各自的参考输出。本文中长提示词和注意力缓存相关的数字是用 Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE 测的。
+`kiloarc-check` 带有表中五份权重各自的参考输出。本文其余数字都是用官方 FP8 权重 Qwen/Qwen4-35B-A3B-FP8 测的。
 
 ## 局限
 
 - 只用一张显卡；目前只支持 Qwen4-35B-A3B 一个模型，权重限于[支持的权重](#支持的权重)一节列出的几份。
 - 在 Intel 原厂的 Arc Pro B70 上测过。友商的 B70 是同一颗 GPU（设备 ID 0xE223）、同样的显存，同一个安装包就能运行，但还没有实测；各家的功耗上限不同（160–310 W），速度可能有差别。
-- 长提示词的预填充需要时间：12.8 万 token 的提示词，预填充速度约 2,200 token/s（约 60 秒）。生成速度从短提示词的约 137 token/s 降到 12.8 万时的约 84 token/s。
+- 长提示词的预填充需要时间：12.8 万 token 的提示词，预填充速度约 4,500 token/s（约 29 秒）。生成速度从短提示词的约 141 token/s 降到 12.8 万时的约 120 token/s。
+- 服务在预填充一个长提示词时，其他正在生成的请求会停下来等它做完，所以短请求可能要等上整段预填充的时间（12.8 万 token 的提示词约 29 秒）。
 - 没有向量嵌入、语音和图像生成接口。
 - 服务启动后的第一个请求，以及第一次遇到某个提示词长度的请求，会多花最多约 0.4 秒。
 

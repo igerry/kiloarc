@@ -19,22 +19,22 @@ KiloArc is an inference engine built for one job: running Qwen models on the Int
 
 | | KiloArc | llama.cpp (Vulkan), same weights |
 |---|---:|---:|
-| Generation speed | **137–140 token/s** | 55 token/s |
-| Prefill speed (512-token prompt) | **2,663 token/s** | 1,073 token/s |
+| Generation speed | **140–143 token/s** | 55 token/s |
+| Prefill speed (512-token prompt) | **3,679 token/s** | 1,073 token/s |
 
-It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, multi-turn sessions, image input and optional multi-token prediction (`--mtp`, up to 1.6× faster generation of code, same output).
+It comes with an **OpenAI-compatible server** (chat, completions and responses, streaming, tool calling, JSON output, thinking mode), several users at once, chats that reuse their earlier turns, image input and optional multi-token prediction (`--mtp`, up to 1.7× faster generation of code, same output).
 
 ## Multi-token prediction (`--mtp`)
 
-With `--mtp`, each step guesses a few tokens and checks them at once; the output is exactly the same as without it. Predictable text such as code gets much faster; when the guesses keep missing, MTP switches itself off and the speed stays about the same.
+With `--mtp`, each step guesses a few tokens and checks them at once; the output is exactly the same as without it. Predictable text such as code gets much faster; text where the guesses often miss, such as Chinese prose, gains little.
 
 | Generation speed, token/s | Off | `--mtp 1` | `--mtp 2` | `--mtp 3` (default) |
 |---|---:|---:|---:|---:|
-| Code | 135.8 | 178.2 | 198.9 | **222.0** |
-| English prose | 135.5 | 135.6 | 135.6 | 135.2 |
-| Chinese prose | 134.8 | 135.3 | 134.6 | 133.2 |
+| Code | 140.6 | 189.6 | 217.3 | **245.4** |
+| English prose | 140.4 | 177.5 | 196.5 | **204.1** |
+| Chinese prose | 139.4 | 155.3 | 155.9 | **142.6** |
 
-The longer the prompt, the smaller the gain: after 4,096 prompt tokens, code goes from 98.0 to 127.9 token/s and English prose from 97.9 to 104.3; after 16,384, MTP switches itself off and is still 4–5% slower than without it. MTP pauses while several requests generate together. Measured with the official FP8 weights, 256 greedy tokens, median of the last four of five requests.
+The longer the prompt, the smaller the gain: with `--mtp 3`, after 4,096 prompt tokens code goes from 129.1 to 221.6 token/s and English prose from 129.1 to 173.4; after 16,384, from 126.8 to 145.0 and from 126.7 to 160.3; summing up a 128K-token document, from 120.1 to 142.9. After a long prompt, text where the guesses keep missing is no faster with MTP and can be slightly slower. MTP pauses while several requests generate together and continues when a request is alone again. Measured with the official FP8 weights, 256 greedy tokens, median of the last four of five requests.
 
 ## Why it is faster
 
@@ -98,17 +98,17 @@ print(reply.choices[0].message.content)
 <details>
 <summary><b>More options</b></summary>
 
-- `--context 131072`: the longest request in tokens, prompt plus answer (default 2,048). The startup log prints how many tokens fit in your GPU's memory, about 160,000 on a B70.
-- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 290,000 (fp8) or 500,000 (nvfp4) tokens then fit on a B70. Generation speed stays about the same; prefill of a long prompt takes up to 9% longer. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
-- `--max-num-seqs 4`: how many HTTP requests run at once (default 8). Later requests wait in a queue. Each running request needs its own context memory.
+- `--context 131072`: the longest request in tokens, prompt plus answer (default 2,048). The startup log prints how many tokens fit in your GPU's memory, about 187,000 on a B70.
+- `--kv-cache-dtype fp8` or `nvfp4`: keep the attention cache in 8 or 4 bits instead of 16 (the names follow vLLM; Qwen4 was trained for NVFP4). Up to about 318,000 (fp8) or 509,000 (nvfp4) tokens then fit on a B70. Generation speed stays about the same; prefill of a 128K-token prompt takes 12% (fp8) or 16% (nvfp4) longer. Answers change slightly: on thirty 1,024-token documents the average loss rises by 0.4% (fp8) and 0.6% (nvfp4).
+- `--max-num-seqs 2`: how many HTTP requests run at once (default 4). Later requests wait in a queue, and so does a long request that does not fit in GPU memory beside the running ones.
 - `--api-key KEY`: require `Authorization: Bearer KEY` on every request.
 - `--reasoning-effort high`: think before answering by default. Requests can also set `reasoning_effort`; the thinking text is returned as `reasoning_content`.
-- `--mtp [N]`: faster generation with the same output as without it (greedy, or sampled with the same seed); `N` (1 to 3, default 3) tokens are guessed per step, which helps most on predictable text such as code. After long prompts (16K tokens) it can be a few percent slower.
+- `--mtp [N]`: faster generation with the same output as without it (greedy, or sampled with the same seed); `N` (1 to 3, default 3) tokens are guessed per step, which helps most on predictable text such as code. The gain is smaller after long prompts, and text where the guesses keep missing can be slightly slower. MTP uses GPU memory of its own, so the longest request is shorter with it: about 145,000 tokens on a B70 (239,000 with fp8, 360,000 with nvfp4).
 - `--temperature 0.7 --seed 1`: sampling instead of greedy decoding.
 - `--image photo.jpg`: ask about an image (with `--chat --text '...'`).
 - `kiloarc --help` lists everything.
 
-The server implements `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/models`, including streaming, `n`, `stop`, `seed`, `logprobs`, `logit_bias`, presence and frequency penalties, tools and `tool_choice`, `response_format` with JSON schemas, images as URLs or data URIs, and `previous_response_id`. Unsupported parameters return an OpenAI-style error. A `session_id` field keeps a chat's cache between requests.
+The server implements `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/models`, including streaming, `n`, `stop`, `seed`, `logprobs`, `logit_bias`, presence and frequency penalties, tools and `tool_choice`, `response_format` with JSON schemas, images as URLs or data URIs, and `previous_response_id`. Unsupported parameters return an OpenAI-style error. When a request begins with the same tokens as an earlier one, such as the next turn of a chat, the server reuses that part instead of computing it again, and `usage` reports it as `cached_tokens`.
 
 </details>
 
@@ -118,21 +118,22 @@ KiloArc reads the weight format from the files, so no option is needed: pass the
 
 | Weights | Download | Generation, token/s | Longest request, tokens |
 |---|---:|---:|---:|
-| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (default) | 60 GB | 137.6 | 162,816 |
-| [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) | 46 GB | 137.5 | 162,816 |
-| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | 135.7 | 160,768 |
-| [intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) | 47 GB | 135.4 | 162,816 |
-| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 67 GB | 137.2 | 162,816 |
+| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (default) | 60 GB | 143.3 | 187,392 |
+| [Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) | 46 GB | 143.1 | 187,392 |
+| [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | 141.4 | 187,392 |
+| [intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound) | 47 GB | 142.0 | 187,392 |
+| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 67 GB | 143.3 | 187,392 |
 
 Qwen's official BF16 release, [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), also runs: its experts are quantized to 4 bits dynamically while loading, the same way as the FP8 release. We do not recommend it: the download is 121 GB, twice the FP8 release, and the model that runs is the same kind of 4-bit model.
 
-`kiloarc-check` knows the reference output of each of the weights in the table. The long-prompt and attention-cache figures in this README were measured with Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE.
+`kiloarc-check` knows the reference output of each of the weights in the table. The other figures in this README were measured with the official FP8 weights, Qwen/Qwen4-35B-A3B-FP8.
 
 ## Limits
 
 - One GPU, and so far one model: Qwen4-35B-A3B, in the weights listed under [Supported weights](#supported-weights).
 - Tested on Intel's own Arc Pro B70. Partner B70 cards have the same GPU (device ID 0xE223) and memory, so the same build runs on them, but they have not been tested; their power limits differ (160–310 W), which can change the speed.
-- Long prompts take time to prefill: a 128K-token prompt is prefilled at about 2,200 token/s (about 60 s). Generation slows from about 137 token/s on short prompts to about 84 token/s at 128K.
+- Long prompts take time to prefill: a 128K-token prompt is prefilled at about 4,500 token/s (about 29 s). Generation slows from about 141 token/s on short prompts to about 120 token/s at 128K.
+- While the server prefills a long prompt, the other running requests stop generating until it is done, so a short request can wait as long as that prefill takes (about 29 s for a 128K-token prompt).
 - No embeddings, audio or image generation endpoints.
 - The first request after the server starts, and the first request with a prompt length it has not seen before, take up to about 0.4 s longer.
 

@@ -202,7 +202,8 @@ class CachedAttention:
             # Same arithmetic for every slot count: the generation limit,
             # MTP and batching do not change a request's output.
             return self.ops.invariant_attention(q,cache_keys,cache_values,gate,pos,mask.numel(),block.scaling)
-        if mask.numel()>128 and getattr(self.ops,"native_qsa",None) is not None:
+        if mask.numel()>128:
+            # Above 128 slots attention always runs on the native QSA kernels.
             return self.ops.native_attention(q,cache_keys,cache_values,gate,pos,mask.numel(), block.scaling, mask=mask,
                                              dense=dense_av and self.use_dense_av,
                                              compatible=compatible or (dense_av and self.compatible_av))

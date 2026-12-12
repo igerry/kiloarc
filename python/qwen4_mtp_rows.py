@@ -25,10 +25,15 @@ SUFFIX = {2: "_pair", 3: "_three", 4: "_four"}
 
 
 class RowsCache:
-    """K/V at fixed addresses, every row's DeltaNet state, and convolution journals.
+    """K/V at fixed addresses, the DeltaNet states, and convolution journals.
 
     ``accepted`` holds the number of drafts accepted by the previous step (0..K); the
-    next step starts from the state after that row. After a reset it is K, the last row.
+    next step's convolution windows start after that row. After a reset it is K, the last row.
+
+    Each DeltaNet state is kept lazily: ``recurrent[i]`` holds the state before the previous
+    step, ``packed_prev[i]`` that step's projected rows and ``pending`` how many of them were
+    accepted (0 after a reset). The next verification applies them in place before its own
+    rows, which it computes without writing any state.
     """
 
     def __init__(self, prefix, position, capacity, group_size, rows, *, track_index=True, workspace=None,
@@ -39,6 +44,8 @@ class RowsCache:
         # the single-step tail, when the native index update handles the rows in order.
         self.raw_slots = raw_slots or 2 * group_size
         self.accepted = torch.full_like(position, self.extra)
+        self.pending = torch.zeros_like(position)
+        self.packed = self.packed_cur = self.packed_prev = None
         self.conv, self.recurrent = {}, {}
         self.keys, self.values, self.raw, self.pooled = {}, {}, {}, {}
         self.track_index = track_index
@@ -57,6 +64,8 @@ class RowsCache:
                     self.raw[i] = workspace.raw[i]
                     self.pooled[i] = workspace.pooled[i][:, :capacity // group_size + 1]
             self.conv, self.recurrent = workspace.conv, workspace.recurrent
+            self.pending, self.packed = workspace.pending, workspace.packed
+            self.packed_cur, self.packed_prev = workspace.packed_cur, workspace.packed_prev
             return
         for i, layer in enumerate(prefix.cache.layers):
             if hasattr(layer, "compressed_states"):
@@ -82,12 +91,20 @@ class RowsCache:
                 for idx, value in layer.conv_states.items():
                     if value is not None:
                         self.conv[i, idx] = pad(value, (self.extra, 0)).contiguous()
-                state = layer.recurrent_states[0]
-                self.recurrent[i] = [torch.empty_like(state) for _ in range(rows)]
+                self.recurrent[i] = torch.empty_like(layer.recurrent_states[0])
+        # The fused DeltaNet projection rows ([QKV, Z, alpha, beta], 12352 wide) of this step and
+        # the previous one, for every DeltaNet layer: one tensor each, copied in one operation.
+        if self.recurrent:
+            layers = sorted(self.recurrent)
+            state = self.recurrent[layers[0]]
+            self.packed = state.new_empty((2, len(layers), 1, rows, 12352), dtype=torch.bfloat16)
+            self.packed_cur = {i: self.packed[0, k] for k, i in enumerate(layers)}
+            self.packed_prev = {i: self.packed[1, k] for k, i in enumerate(layers)}
 
     def reset_cache(self, cache, length):
         self.position.fill_(length)
         self.accepted.fill_(self.extra)
+        self.pending.zero_()
         groups, remainder = divmod(length, self.group_size)
         for i, layer in enumerate(cache.layers):
             if i in self.keys:
@@ -107,7 +124,7 @@ class RowsCache:
                 for idx, value in layer.conv_states.items():
                     if value is not None:
                         self.conv[i, idx][..., self.extra:].copy_(value)
-                self.recurrent[i][-1].copy_(layer.recurrent_states[0])
+                self.recurrent[i].copy_(layer.recurrent_states[0])
 
     def window(self, options, width):
         # Window starting at journal tap `accepted` (device-side choice).
@@ -125,7 +142,15 @@ class RowsCache:
         return joined
 
     def get_recurrent_state(self, layer_idx):
-        return torch.stack(self.recurrent[layer_idx]).index_select(0, self.accepted).squeeze(0)
+        raise NotImplementedError("verification states are lazy; NativeRowsDelta reads them")
+
+    def commit_rows(self, accepted):
+        """After a verification: its accepted rows become the pending rows of the next one."""
+        if self.packed is not None:
+            self.pending.copy_(accepted + 1)
+            # A kernel, not a device memcpy: graph replay of a large memcpy between expandable-segment
+            # allocations crashed the host on the B70.
+            torch.bitwise_or(self.packed[0].view(torch.int16), 0, out=self.packed[1].view(torch.int16))
 
     def is_recording_past(self, layer_idx):
         return True
@@ -195,10 +220,24 @@ class NativeRowsDelta:
         self.project = lib.qwen4_w8_project_conv_rows
         self.project.argtypes = [c.c_void_p] * 9 + [c.c_size_t, c.c_char_p, c.c_size_t]
         self.project.restype = c.c_int
-        self.update = lib.qwen4_delta_step_rows
-        self.update.argtypes = [c.c_void_p] * 7 + [c.c_size_t, c.c_char_p, c.c_size_t]
+        self.update = lib.qwen4_delta_step_rows_lazy
+        self.update.argtypes = [c.c_void_p] * 8 + [c.c_size_t, c.c_char_p, c.c_size_t]
         self.update.restype = c.c_int
-        self.addresses = {}
+        self.flush_rows = lib.qwen4_delta_flush_rows
+        self.flush_rows.argtypes = [c.c_void_p] * 6 + [c.c_char_p, c.c_size_t]
+        self.flush_rows.restype = c.c_int
+        self.blocks = {}
+
+    def flush(self, cache, count):
+        """Apply the first ``count`` (device tensor) pending rows to every state in place."""
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(count.device).sycl_queue
+        for idx, state in cache.recurrent.items():
+            block = self.blocks[idx]
+            if self.flush_rows(queue, cache.packed_prev[idx].data_ptr(), block.A_log.data_ptr(),
+                               block.dt_bias.data_ptr(), count.data_ptr(), state.data_ptr(), error, len(error)):
+                raise RuntimeError(error.value.decode())
+        cache.pending.zero_()
 
     def __call__(self, delta, x, cache):
         rows = self.rows
@@ -206,10 +245,10 @@ class NativeRowsDelta:
         idx = block.layer_idx
         proj = delta.packed_in
         journal = cache.conv[idx, 0]
-        snapshots = self.addresses.get(idx)
-        if snapshots is None:
-            snapshots = self.addresses[idx] = (c.c_void_p * rows)(*(s.data_ptr() for s in cache.recurrent[idx]))
-        packed = x.new_empty((1, rows, proj.out_features))
+        self.blocks[idx] = block
+        if proj.out_features != 12352:
+            raise ValueError("unexpected DeltaNet projection width")
+        packed = cache.packed_cur[idx]
         result = x.new_empty((1, rows, 4096))
         norm = torch.empty_like(result)
         error = c.create_string_buffer(256)
@@ -218,8 +257,9 @@ class NativeRowsDelta:
                         journal.data_ptr(), block.conv1d.weight.data_ptr(), self.ops.conv_silu.data_ptr(),
                         cache.accepted.data_ptr(), packed.data_ptr(), rows, error, len(error)):
             raise RuntimeError(error.value.decode())
-        if self.update(queue, packed.data_ptr(), block.A_log.data_ptr(), block.dt_bias.data_ptr(),
-                       cache.accepted.data_ptr(), snapshots, result.data_ptr(), rows, error, len(error)):
+        if self.update(queue, packed.data_ptr(), cache.packed_prev[idx].data_ptr(), block.A_log.data_ptr(),
+                       block.dt_bias.data_ptr(), cache.pending.data_ptr(), cache.recurrent[idx].data_ptr(),
+                       result.data_ptr(), rows, error, len(error)):
             raise RuntimeError(error.value.decode())
         gate = packed[:, :, 8192:12288].contiguous()
         self.ops.prompt_delta_norm(result, gate, block.norm.weight, norm, eps=block.norm.variance_epsilon,
@@ -261,7 +301,7 @@ class TargetRowsGraph:
                              == (4, 1, 128))
         if self.sparse and not self.native_index:
             raise ValueError("sparse multi-row verification needs the native index update")
-        if not (hasattr(ops.library, "qwen4_delta_step_rows") and hasattr(ops.library, "qwen4_hc_final_batch")
+        if not (hasattr(ops.library, "qwen4_delta_step_rows_lazy") and hasattr(ops.library, "qwen4_hc_final_batch")
                 and getattr(run, "cached_ple_layers", None) and getattr(ops, "invariant_qsa", None) is not None):
             raise ValueError("multi-row verification needs the native decode kernels")
         self.qsa_decode = run.attention
@@ -378,6 +418,28 @@ class TargetRowsGraph:
             ops.hc_norm(v, module.weight, out, eps=module.eps, tokens=1)
             return out
         history = cache.get_conv_state(block.layer_idx, state_idx=1).contiguous()
+        if ops.ple_rows is not None:
+            # All rows per launch; the row kernels keep each row's single-row arithmetic, and the
+            # W8 projections are row-invariant.
+            gate_rows, conv_rows, norm_rows = ops.ple_rows
+            rows = self.rows
+
+            def norm_all(module, v):
+                out = torch.empty_like(v)
+                norm_rows(v, module.weight, out, eps=module.eps, tokens=rows)
+                return out
+            x = hidden_states.contiguous()
+            value = self.inputs.ple_value[:, :rows].contiguous()
+            key = norm_all(block.norm_key, block.key_proj(value))
+            query = norm_all(block.norm_query, x)
+            gated = torch.empty_like(x)
+            gate_rows(key, query, block.value_proj(value), ops.sigmoid_lut, gated, tokens=rows)
+            normed = norm_all(block.norm_conv, gated)
+            terms = torch.empty_like(x)
+            conv_rows(normed, history, block.conv1d.weight, ops.silu_lut, gated,
+                      torch.full_like(x, -0.0), terms, tokens=rows)
+            cache.update_conv_state(normed.transpose(1, 2), block.layer_idx, state_idx=1)
+            return terms
         terms, normed_rows = [], []
         minus_zero = torch.full_like(hidden_states[:, :1], -0.0)
         for j in range(self.rows):
@@ -469,8 +531,7 @@ class TargetRowsGraph:
 
     def _batched_sparse(self, block, queries, pools):
         indexer = block.indexer
-        return (self.batch_sparse and getattr(self.ops, "native_qsa", None) is not None
-                and getattr(self.ops, "sparse_rows_ready", False) and 2 <= self.rows <= 4
+        return (self.batch_sparse and getattr(self.ops, "sparse_rows_ready", False) and 2 <= self.rows <= 4
                 and self.capacity > indexer.token_budget and indexer.compress_ratio == 4
                 and indexer.token_budget == 2048
                 and all(query.shape == (1, 1, 4, 128) and query.dtype == torch.bfloat16 for query in queries)
@@ -556,6 +617,7 @@ class TargetRowsGraph:
         if self.native_index:
             self._restore_tails(positions, accepted)
         self.cache.accepted.copy_(accepted)
+        self.cache.commit_rows(accepted)
         self.position.add_(1 + accepted)
         token = winners.index_select(0, accepted)
         return torch.cat((accepted, token))
@@ -634,10 +696,13 @@ class TargetRowsGraph:
                     attention.tail.copy_(self.cache.compressed_tail(i, length))
                     attention.indexed_length = length
             accepted = self.last_accepted - drop
-            for i, snapshots in self.cache.recurrent.items():
+            # The states hold the state before the last step: apply its rows up to the last kept one.
+            # pending is 0 once flushed, so publishing twice applies nothing twice.
+            self.delta.flush(self.cache, (self.cache.pending - drop).clamp_(min=0))
+            for i, state in self.cache.recurrent.items():
                 layer = run.cache.layers[i]
                 layer.cumulative_length_linear.copy_((self.position - drop).view_as(layer.cumulative_length_linear))
-                layer.recurrent_states[0].copy_(snapshots[accepted])
+                layer.recurrent_states[0].copy_(state)
                 for idx, value in layer.conv_states.items():
                     if value is not None:
                         value.copy_(self.cache.conv[i, idx][..., accepted:accepted + value.size(-1)])

@@ -72,6 +72,13 @@ class DecodeOps:
         self.inject = self.bind(library.qwen4_inject, 4, count=True)
         self.ple_gate = self.bind(library.qwen4_ple_gate,5)
         self.ple_conv_add = self.bind(library.qwen4_ple_conv_add,7)
+        # Verification rows: each row with the single-row arithmetic (absent in older libraries).
+        rows = [getattr(library, name, None) for name in
+                ("qwen4_ple_gate_rows", "qwen4_ple_conv_add_rows", "qwen4_hc_norm_rows")]
+        self.ple_rows = None
+        if all(kernel is not None for kernel in rows):
+            self.ple_rows = (self.bind(rows[0], 5, count=True), self.bind(rows[1], 7, count=True),
+                             self.bind(rows[2], 3, epsilon=True, count=True))
         self.conv = self.bind(library.qwen4_conv_step, 4)
         self.prompt_conv = self.bind(library.qwen4_prompt_conv, 4, count=True)
         resume_conv = getattr(library,"qwen4_prompt_conv_resume",None)
@@ -162,6 +169,12 @@ class DecodeOps:
         if self.invariant_qsa_n is not None:
             self.invariant_qsa_n.argtypes = [c.c_void_p]*10+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
             self.invariant_qsa_n.restype = c.c_int
+        # Sparse decode with the keys read from the cache through the selection (only the values gathered).
+        self.invariant_qsa_cached = getattr(library, "qwen4_invariant_qsa_cached", None)
+        if self.invariant_qsa_cached is not None:
+            self.invariant_qsa_cached.argtypes = ([c.c_void_p]*11+[c.c_size_t]*4
+                                                  +[c.c_int,c.c_float,c.c_char_p,c.c_size_t])
+            self.invariant_qsa_cached.restype = c.c_int
         self.invariant_qsa_shared_n = getattr(library, "qwen4_invariant_qsa_shared_n", None)
         if self.invariant_qsa_shared_n is not None:
             self.invariant_qsa_shared_n.argtypes = [c.c_void_p]*10+[c.c_size_t]*3+[c.c_float,c.c_char_p,c.c_size_t]
@@ -645,12 +658,14 @@ class DecodeOps:
         last = positions.new_empty(1)
         if qwen4_kv.is_rows(keys) and (not keys.is_contiguous() or not values.is_contiguous()):
             raise ValueError("quantized K/V caches must be contiguous")
-        selected_keys, selected_values = (v.new_empty((1,2,pitch,256)) for v in (keys,values))
         error = c.create_string_buffer(256)
         queue = torch.xpu.current_stream(query.device).sycl_queue
         tensors = (query,pools,positions,scores,indices,last)
         if self.live_index(queue,*(v.data_ptr() for v in tensors),groups,keep,error,len(error)):
             raise RuntimeError(error.value.decode())
+        if self.cached_ready(keys):
+            return self.cached_attention(q,keys,values,gate,indices,last,1,pitch,scale)
+        selected_keys, selected_values = (v.new_empty((1,2,pitch,256)) for v in (keys,values))
         tensors = (keys,values,indices,selected_keys,selected_values,last)
         if qwen4_kv.is_rows(keys):
             status = self.gather_rows(queue,*(v.data_ptr() for v in tensors),1,keys.size(2),pitch,
@@ -665,6 +680,49 @@ class DecodeOps:
             # this matches dense decode exactly.
             return self.invariant_attention(q,selected_keys,selected_values,gate,last,pitch,scale)
         return self.native_attention(q,selected_keys,selected_values,gate,last,pitch,scale,sparse=True)
+
+    def cached_ready(self, keys):
+        return (self.invariant_qsa_cached is not None and getattr(self, "sigmoid_lut", None) is not None
+                and (self.gather_rows is not None if qwen4_kv.is_rows(keys)
+                     else getattr(self, "live_gather_grouped", None) is not None and self.live_gather_n is not None))
+
+    def cached_attention(self, q, keys, values, gate, indices, last, rows, pitch, scale):
+        """Sparse decode of 1-4 rows from their selections: the values are gathered, the scores
+        read the keys from the cache; the arithmetic of invariant_attention / invariant_qsa_n."""
+        if (keys.shape != values.shape or keys.size(1) != 2 or not keys.is_contiguous() or not values.is_contiguous()
+                or gate.stride(-2) != 512 or gate.stride(-1) != 1 or q.numel() != rows*4096):
+            raise ValueError("unexpected cached QSA layout")
+        context = keys.size(2)
+        selected_values = q.new_empty((rows,2,pitch,256))
+        error = c.create_string_buffer(256)
+        queue = torch.xpu.current_stream(q.device).sycl_queue
+        if qwen4_kv.is_rows(keys):
+            status = self.gather_rows(queue,keys.data_ptr(),values.data_ptr(),indices.data_ptr(),None,
+                                      selected_values.data_ptr(),last.data_ptr(),rows,context,pitch,
+                                      qwen4_kv.code(keys),error,len(error))
+            code = qwen4_kv.code(keys)
+        else:
+            if rows == 1:
+                status = self.live_gather_grouped(queue,keys.data_ptr(),values.data_ptr(),indices.data_ptr(),None,
+                                                  selected_values.data_ptr(),last.data_ptr(),context,pitch,
+                                                  error,len(error))
+            else:
+                status = self.live_gather_n(queue,keys.data_ptr(),values.data_ptr(),indices.data_ptr(),None,
+                                            selected_values.data_ptr(),last.data_ptr(),context,pitch,rows,
+                                            error,len(error))
+            code = -1
+        if status:
+            raise RuntimeError(error.value.decode())
+        # Row-major queries: each row's sixteen heads are one 4096-wide block.
+        grouped = q.transpose(1,2).contiguous() if rows > 1 else q.contiguous()
+        out = q.new_empty((1,rows,4096))
+        scores = q.new_empty((rows,16,pitch))
+        probabilities = q.new_empty((rows,16,(pitch+15)//16*16))
+        tensors = (grouped,keys,indices,selected_values,gate,self.sigmoid_lut,last,scores,out,probabilities)
+        if self.invariant_qsa_cached(queue,*(t.data_ptr() for t in tensors),rows,pitch,pitch,context,code,scale,
+                                     error,len(error)):
+            raise RuntimeError(error.value.decode())
+        return out
 
     @property
     def dense_rows_ready(self):
@@ -722,12 +780,14 @@ class DecodeOps:
         scores = query.new_empty((rows,groups),dtype=torch.float32)
         indices = positions.new_empty((rows,pitch))
         last = positions.new_empty(rows)
-        selected_keys,selected_values = (v.new_empty((rows,2,pitch,256)) for v in (keys,values))
         error = c.create_string_buffer(256)
         queue = torch.xpu.current_stream(q.device).sycl_queue
         tensors = (query.contiguous(),pools,positions,scores,indices,last)
         if self.live_index_n(queue,*(t.data_ptr() for t in tensors),groups,keep,rows,error,len(error)):
             raise RuntimeError(error.value.decode())
+        if self.cached_ready(keys):
+            return self.cached_attention(q,keys,values,gate,indices,last,rows,pitch,scale)
+        selected_keys,selected_values = (v.new_empty((rows,2,pitch,256)) for v in (keys,values))
         tensors = (keys,values,indices,selected_keys,selected_values,last)
         if qwen4_kv.is_rows(keys):
             status = self.gather_rows(queue,*(t.data_ptr() for t in tensors),rows,keys.size(2),pitch,

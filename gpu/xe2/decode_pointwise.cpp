@@ -89,6 +89,54 @@ extern "C" int qwen4_ple_conv_add(sycl::queue *q, const bf16 *normed, bf16 *hist
     },err,n);
 }
 
+// Two to four consecutive positions of one request (speculative verification): each row with the arithmetic of
+// qwen4_ple_gate on that row alone.
+extern "C" int qwen4_ple_gate_rows(sycl::queue *q, const bf16 *key, const bf16 *query, const bf16 *value,
+        const bf16 *sigmoid_lut, bf16 *gated, size_t tokens, char *err, size_t n) {
+    return dispatch([&] {
+        q->parallel_for(sycl::nd_range<1>(tokens*4*256,256),[=](sycl::nd_item<1> it) {
+            const unsigned job=it.get_group_linear_id(), lane=it.get_local_linear_id();
+            const unsigned token=job/4, stream=job%4;
+            float sum=0;
+            for (unsigned c=lane; c<2048; c+=256) {
+                unsigned i=token*8192+stream*2048+c;
+                sum+=float(bf16(float(key[i])*float(query[i])));
+            }
+            sum=sycl::reduce_over_group(it.get_group(),sum,sycl::plus<float>());
+            float scaled=float(bf16(float(bf16(sum))*(1.f/45.25483399593904f)));
+            bf16 root=bf16(sycl::sqrt(sycl::max(sycl::fabs(scaled),float(bf16(1.e-6f)))));
+            bf16 signed_root=scaled==0 ? bf16(0.f) : bf16(sycl::copysign(float(root),scaled));
+            float gate=float(sigmoid_lut[sycl::bit_cast<uint16_t>(signed_root)]);
+            for (unsigned c=lane; c<2048; c+=256)
+                gated[token*8192+stream*2048+c]=bf16(gate*float(value[token*2048+c]));
+        });
+    },err,n);
+}
+
+// The rows in order, each as qwen4_ple_conv_add: a row's window holds the rows before it.
+extern "C" int qwen4_ple_conv_add_rows(sycl::queue *q, const bf16 *normed, bf16 *history,
+        const bf16 *weight, const bf16 *silu_lut, const bf16 *gated, const bf16 *x, bf16 *out,
+        size_t tokens, char *err, size_t n) {
+    return dispatch([&] {
+        q->parallel_for(sycl::range<1>(8192),[=](sycl::id<1> id) {
+            const unsigned c=id[0];
+            bf16 *state=history+c*9;
+            for (unsigned t=0; t<tokens; ++t) {
+                const unsigned i=t*8192+c;
+                float sum=0;
+                for (unsigned k=0; k<3; ++k)
+                    sum=sycl::fma(float(state[k*3]),float(weight[c*4+k]),sum);
+                sum=sycl::fma(float(normed[i]),float(weight[c*4+3]),sum);
+                for (unsigned k=0; k<8; ++k) state[k]=state[k+1];
+                state[8]=normed[i];
+                const bf16 activated=silu_lut[sycl::bit_cast<uint16_t>(bf16(sum))];
+                const bf16 delta=bf16(float(gated[i])+float(activated));
+                out[i]=bf16(float(x[i])+float(delta));
+            }
+        });
+    },err,n);
+}
+
 extern "C" int qwen4_host_input_supported(sycl::queue *q, const void *host) {
     return sycl::get_pointer_type(host,q->get_context())==sycl::usm::alloc::host;
 }
@@ -274,6 +322,12 @@ static int hc_norm(sycl::queue *q, const bf16 *x, const bf16 *weight, bf16 *out,
 extern "C" int qwen4_hc_norm(sycl::queue *q, const bf16 *x, const bf16 *weight,
                              bf16 *out, float eps, size_t tokens, char *error, size_t n) {
     return hc_norm<false>(q, x, weight, out, nullptr, nullptr, nullptr, eps, tokens, error, n);
+}
+
+// Any number of rows, each with the single-row path's 256-lane reduction.
+extern "C" int qwen4_hc_norm_rows(sycl::queue *q, const bf16 *x, const bf16 *weight,
+                                  bf16 *out, float eps, size_t tokens, char *error, size_t n) {
+    return hc_norm<false,256>(q, x, weight, out, nullptr, nullptr, nullptr, eps, tokens, error, n);
 }
 
 extern "C" int qwen4_hc_norm_pair(sycl::queue *q, const bf16 *x, const bf16 *weight,

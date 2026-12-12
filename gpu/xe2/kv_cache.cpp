@@ -91,14 +91,15 @@ extern "C" int qwen4_qsa_live_gather_rows(sycl::queue *q, const uint8_t *keys, c
             const size_t i = index[0], part = i % kv::chunks, job = i / kv::chunks;
             const size_t row = job / (heads * pitch), head = (job / pitch) % heads, slot = job % pitch;
             const size_t used = size_t(selected_last[row]) + 1;
+            // Without selected_keys only the values are gathered (the scores read the keys).
             chunk_t k(bf16(0.f)), v(bf16(0.f));
             if (slot < used) {
                 const size_t source = (head * context + size_t(indices[row * pitch + slot])) * row_bytes;
-                k = kv::load_chunk(keys + source, part, format);
+                if (selected_keys) k = kv::load_chunk(keys + source, part, format);
                 v = kv::load_chunk(values + source, part, format);
             }
             const size_t dst = job * kv::dim + part * kv::chunk;
-            *reinterpret_cast<chunk_t *>(selected_keys + dst) = k;
+            if (selected_keys) *reinterpret_cast<chunk_t *>(selected_keys + dst) = k;
             *reinterpret_cast<chunk_t *>(selected_values + dst) = v;
         });
     }, error, bytes);

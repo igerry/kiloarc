@@ -1,15 +1,22 @@
 """Stateful text generation over the native Linux Qwen4 decoder."""
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from dataclasses import dataclass
+import gc
 import json
 import math
+import os
 import random
-from threading import Condition
+from threading import Condition, Lock
+import sys
 from time import perf_counter
 from unittest.mock import patch
+import weakref
+
+# As in qwen4_w4_decode, for programs that start here.
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 from transformers import AutoTokenizer
@@ -18,6 +25,7 @@ from qwen4_chunk_prefill import ChunkPrefill
 from qwen4_controls import ControlBuffers, Features
 import qwen4_kv
 from qwen4_long_prompt import LongPrompt
+from qwen4_prefix import Checkpoints
 from qwen4_screen_head import ScreenedW8Head
 from qwen4_static import ShortDecode, StagedInputs, deterministic_prefill_mode, project_head
 from qwen4_slice import PROMPT
@@ -26,23 +34,141 @@ from qwen4_slice import PROMPT
 # The MTP warm-up prompt needs this much context; requests use MTP at any length.
 MTP_MIN_TOKENS = 64
 MTP_LONG_RESERVED_BYTES = 24 * 2**30
-# Measured on the B70 with the speed preset (32K, 128K and 256K requests): device
-# memory a request needs on top of the loaded model. The per-token part is the
-# attention K/V, the compressed index and the long-prompt buffers.
-CONTEXT_BYTES_PER_TOKEN = 62 * 1024
-# Of that, the part that scales with the K/V row width of --kv-cache-dtype: the
-# cache, its packed copy and the long-prompt buffers. Fitted to the peak memory
-# growth from 32K to 128K tokens: 63, 34 and 16 KB per token for BF16, fp8 and
-# nvfp4, which this model puts at 62, 34.8 and 20.3.
-CONTEXT_KV_BYTES_PER_TOKEN = 58 * 1024
-CONTEXT_FIXED_BYTES = 2**30
 CONTEXT_MARGIN_BYTES = 2**30
+# Reserved memory above (VRAM - margin - this) makes long prefill return the allocator's free blocks after each chunk.
+TRIM_HEADROOM_BYTES = 4 * 2**30
+# Free allocator blocks above this are returned to the driver when a request ends.
+IDLE_CACHE_BYTES = 2**30
+
+# GPU memory of one request beyond its K/V and prompt workspace, whose sizes follow from the cache format
+# (allocations measured on the B70 with BF16, fp8 and nvfp4 K/V, prompts of 75K to 250K tokens):
+# a long prompt prefilled into a new or claimed decoder keeps its fixed state and, per prompt position, its
+# compressed index (0.13 GiB + 641 bytes measured);
+DECODER_FIXED_BYTES = 136 * 2**20
+INDEX_BYTES_PER_TOKEN = 648
+# once a decoder for the whole --context decodes, per slot its index pools, rotary table and positions;
+DECODER_BYTES_PER_SLOT = 1536
+# with MTP, the verification graph bound to the decoder's K/V: per slot its index pools (640 bytes), rotary table
+# (256) and positions (8), and a fixed part (73 MiB measured);
+MTP_ROWS_FIXED_BYTES = 80 * 2**20
+MTP_ROWS_BYTES_PER_SLOT = 904
+# and per slot of the request's draft graph (its K/V are 2 KiB of that);
+MTP_DRAFT_BYTES_PER_SLOT = 2368
+# per prompt token with MTP (or to speculate later), the draft K/V and index filled during prefill;
+DRAFT_SEED_BYTES_PER_TOKEN = 2112
+# the temporaries of the largest prompt chunk: per row of the first (dense) chunk, 0.31-0.35 GiB for 2,048 rows;
+PREFILL_DENSE_BYTES_PER_ROW = 184 * 1024
+# a sparse chunk's fixed part and per row (1.19 GiB for 8,192 rows),
+PREFILL_CHUNK_BYTES = 660 * 2**20
+PREFILL_BYTES_PER_ROW = 72 * 1024
+# and per position of the chunk's end past 128K (0.55 GiB more at 248K);
+LONG_PREFILL_POSITION = 131072
+PREFILL_BYTES_PER_POSITION = 5136
+# The allocator's free blocks at a request's peak beyond those it keeps after emptying its cache, and the
+# driver's growth during the request (at most 0.66 GiB measured, with nvfp4 K/V and MTP; 0.03-0.56 GiB otherwise;
+# prompts of 75K to 510K tokens in all three cache formats).
+ALLOCATOR_SLACK_BYTES = 800 * 2**20
+# Free blocks the allocator keeps after emptying its cache (partly used pages, graph pools): 0.37-0.53 GiB
+# measured where the memory gate measures; the startup estimate counts this much at least.
+RESIDUAL_SLACK_BYTES = 600 * 2**20
+# What the first request of an engine without warm-up (the command line) adds once: the driver's memory for the
+# compiled kernels and the shared short decoder (0.63 GiB measured), and with MTP the MTP layer's weights (0.58 GiB).
+FIRST_REQUEST_BYTES = 650 * 2**20
+MTP_LAYER_BYTES = 600 * 2**20
 
 
-def context_bytes_per_token():
-    """Device memory per context position of one request, for the active KV cache format."""
-    kv = CONTEXT_KV_BYTES_PER_TOKEN * qwen4_kv.width() // qwen4_kv.DIM
-    return CONTEXT_BYTES_PER_TOKEN - CONTEXT_KV_BYTES_PER_TOKEN + kv
+@dataclass(frozen=True)
+class MemoryNeed:
+    """What a request is about to allocate: ``bytes`` in all, whether that includes a new decoder for the whole
+    --context, and whether the request takes over the K/V an ended long MTP request left bound. ``claim_bytes``:
+    what it needs instead if it may take over bound K/V that a retained idle session still holds, once the memory
+    gate has released that session (0: it may not). ``packed_bytes``: the engine's shared prompt workspace, which
+    the request reuses and ``bytes`` leaves out; counted if the gate releases the workspace first."""
+    bytes: int = 0
+    new_decoder: bool = False
+    claim: bool = False
+    claim_bytes: int = 0
+    packed_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class MemoryModel:
+    """GPU memory a request needs while it prefills and starts decoding, for the memory gate and the startup
+    estimate. The K/V and the packed prompt workspace are exact for the cache format; the rest was measured."""
+    kv_bytes_per_slot: int
+    packed_bytes_per_token: int
+    dense_budget: int
+    sparse_chunk: int
+
+    @classmethod
+    def of(cls, model, *, attention_layers, dense_budget, sparse_chunk, packed):
+        heads = model.config.num_key_value_heads
+        kv = attention_layers * 2 * heads * qwen4_kv.bytes_per_position()
+        # Packed four-position groups of BF16, per head, for keys and values.
+        workspace = attention_layers * 2 * heads * qwen4_kv.packed_width() * 2 // 4 if packed else 0
+        return cls(kv, workspace, dense_budget, sparse_chunk)
+
+    def decoder(self, slots, *, claim=False):
+        """A decoder of ``slots`` positions as it decodes; with ``claim`` its K/V already exist."""
+        return slots * (DECODER_BYTES_PER_SLOT + (0 if claim else self.kv_bytes_per_slot))
+
+    @staticmethod
+    def rows_graph(slots):
+        """The verification graph of a decoder of ``slots`` positions, bound to its K/V (0: none)."""
+        return MTP_ROWS_FIXED_BYTES + MTP_ROWS_BYTES_PER_SLOT * slots if slots else 0
+
+    def chunk_bytes(self, end, start=0):
+        """Temporaries of the largest chunk when prompt positions [start, end) are prefilled: up to the dense
+        budget in one dense chunk, then sparse chunks, whose temporaries also grow with the position."""
+        largest = 0
+        dense_end = min(end, self.dense_budget)
+        if start < dense_end:
+            largest = PREFILL_DENSE_BYTES_PER_ROW * (dense_end - start)
+        sparse_start = max(start, self.dense_budget)
+        if end > sparse_start:
+            rows = min(end - sparse_start, self.sparse_chunk)
+            largest = max(largest, PREFILL_CHUNK_BYTES + PREFILL_BYTES_PER_ROW * rows
+                          + PREFILL_BYTES_PER_POSITION * max(0, end - LONG_PREFILL_POSITION))
+        return largest
+
+    def need(self, *, decoder_slots=0, claim=False, prompt=0, start=0, packed_slots=0, seed_tokens=0, mtp_slots=0,
+             rows_slots=0, copy_slots=0):
+        """Bytes a request allocates from its prefill to its first verification step.
+
+        ``decoder_slots``: a new decoder of that many positions (0: the request keeps its decoder; ``claim``: the
+        new decoder takes over K/V that exist); ``prompt``: the prompt's length, of which positions from ``start``
+        are prefilled; ``packed_slots``: positions of a new packed prompt workspace; ``seed_tokens``: positions of
+        draft state built during the prefill; ``mtp_slots`` and ``rows_slots``: a new draft graph and a new
+        verification graph of that many positions; ``copy_slots``: positions of K/V a continuation gathers from
+        its old decoder before they move into the new one. The prefill's temporaries (workspace, chunk) are freed
+        before the decoder's graphs are built, so the larger of the two phases counts, plus the allocator's slack at
+        the peak."""
+        kv = (0 if claim else self.kv_bytes_per_slot * decoder_slots) + self.kv_bytes_per_slot * copy_slots
+        state = (DECODER_FIXED_BYTES if decoder_slots else 0) + INDEX_BYTES_PER_TOKEN * (prompt - start)
+        seed = DRAFT_SEED_BYTES_PER_TOKEN * seed_tokens
+        prefill = 0
+        if prompt > start:
+            prefill = self.packed_bytes_per_token * packed_slots + self.chunk_bytes(prompt, start)
+        setup = (DECODER_BYTES_PER_SLOT * decoder_slots + MTP_DRAFT_BYTES_PER_SLOT * mtp_slots
+                 + self.rows_graph(rows_slots))
+        return kv + state + seed + max(prefill, setup) + ALLOCATOR_SLACK_BYTES
+
+    @staticmethod
+    def first_request(*, fresh, mtp_layer):
+        """What a first request adds once on an engine that did not warm up (``fresh``: nothing decoded yet;
+        ``mtp_layer``: the MTP layer is not loaded yet)."""
+        return (FIRST_REQUEST_BYTES if fresh else 0) + (MTP_LAYER_BYTES if mtp_layer else 0)
+
+    def fresh_request(self, tokens, *, mtp, claim=False, shared_packed=False):
+        """The need of a new request whose prompt fills a --context of ``tokens``: its decoder (with ``claim`` it
+        takes over the bound K/V and their verification graph), its prompt workspace (``shared_packed``: without
+        MTP the engine's workspace for the whole --context exists already) and with MTP its draft state and graphs."""
+        dense = tokens <= self.dense_budget
+        packed = 0 if dense or tokens < 8192 else (tokens if mtp else (0 if shared_packed else tokens))
+        long_mtp = mtp and not dense
+        return self.need(decoder_slots=0 if dense else tokens, claim=claim, prompt=tokens, packed_slots=packed,
+                         seed_tokens=tokens if mtp else 0, mtp_slots=tokens if long_mtp else 0,
+                         rows_slots=tokens if long_mtp and not claim else 0)
 
 
 def topk_candidates(scores, k, *, ordered):
@@ -247,11 +373,33 @@ class TextEngine:
         self._vision = None
         self.batch_worker = None
         self.small_sampler = ops.sample_topk if getattr(ops,"sample_small",None) is not None else None
-        self.active_requests = 0
+        self.entered_requests = 0
+        # Requests about to allocate a decoder for the whole --context wait in reserve_decoder until it fits
+        # in GPU memory beside the running ones; they do not count as active meanwhile.
+        self.memory_changed = Condition()
+        self.decoder_gate = Lock()
+        self.decoder_queue = 0
+        self.pending_bytes = 0
+        # Called with no argument to drop buffers kept only for a later request (retained HTTP sessions).
+        self.release_hooks = []
+        # Called with no argument before a new long MTP request checks whether it can take over the bound K/V:
+        # conversations kept only for prefix reuse give them up (as the previous request's decoder would).
+        self.claim_hooks = []
         self.mtp_kernel, self.mtp_decoder = mtp_kernel,None
         # Draft tokens proposed per verification step (--mtp N).
         self.mtp_drafts = mtp_drafts
         self.memory_ceiling = None
+        self.memory_model = MemoryModel.of(model, attention_layers=len(budgets), dense_budget=self.dense_budget,
+                                           sparse_chunk=sparse_chunk,
+                                           packed=getattr(ops, "sparse_prompt_packed", None) is not None)
+        # Device memory in use that the allocator does not count (captured graphs, driver), as last measured.
+        self.device_overhead = 0
+        # Decoders for the whole --context that are alive (a request's or a retained session's).
+        self.long_decoders = weakref.WeakSet()
+        self.attention_ids = frozenset(i for i, layer in enumerate(model.layers) if hasattr(layer, "self_attn"))
+        # Sessions can resume a long prompt from the checkpoints of an earlier one (TextSession.enable_prefix_reuse)
+        # when long prompts are prefilled straight into the decoder's K/V.
+        self.prefix_reuse = self.sparse and getattr(ops, "sparse_prompt_strided", None) is not None
 
     @contextmanager
     def gpu_turn(self):
@@ -275,23 +423,252 @@ class TextEngine:
 
     @contextmanager
     def request(self):
-        with self.ready:
-            self.active_requests += 1
+        with self.memory_changed:
+            self.entered_requests += 1
         try:
             yield
         finally:
-            with self.ready:
-                self.active_requests -= 1
+            with self.memory_changed:
+                self.entered_requests -= 1
+                self.memory_changed.notify_all()
+
+    @property
+    def active_requests(self):
+        """Requests running now; those waiting for GPU memory in reserve_decoder do not count."""
+        return self.entered_requests - self.decoder_queue
+
+    def device_used(self):
+        """Device memory in use (live tensors, captured graphs and what the driver holds for this process and
+        any other), after returning the allocator's free blocks."""
+        with self.gpu_turn():
+            self.stream.synchronize()
+            torch.xpu.empty_cache()
+            reserved = torch.xpu.memory_reserved(self.device)
+        used = reserved
+        try:
+            free, total = torch.xpu.mem_get_info(self.device)
+        except (AttributeError, RuntimeError):
+            free = total = 0
+        if 0 < free <= total:
+            used = max(used, total - free)
+        self.device_overhead = used - reserved
+        return used
+
+    def memory_budget(self):
+        return torch.xpu.get_device_properties(self.device).total_memory - CONTEXT_MARGIN_BYTES
+
+    def release_bound_kv(self):
+        """Drop the K/V an ended long MTP request left bound to its verification graph for reuse, when no request
+        uses them. Call on the model stream's turn."""
+        return self.mtp_decoder is not None and self.mtp_decoder.release_bound()
+
+    def release_short_graphs(self):
+        """Drop the captured 1-16-token prompt graphs; prefill captures them again when such a prompt arrives.
+        Call on the model stream's turn."""
+        if self.short_graphs:
+            self.short_graphs = {}
+
+    def release_idle(self, *, keep_bound=False):
+        """Drop device buffers kept only so that a later request can reuse them: retained sessions' long decoders,
+        batches of ended requests, the MTP graphs above the dense budget, the bound K/V of an ended long MTP request
+        (unless ``keep_bound``: the caller is about to claim them), the packed prompt workspace and the short-prompt
+        graphs. Rebuilding any of them gives the same results."""
+        for hook in tuple(self.release_hooks):
+            hook()
+        if self.batch_worker is not None:
+            self.batch_worker.release_idle()
+        if self.mtp_decoder is not None:
+            self.mtp_decoder.release_idle(keep_bound=keep_bound)
+        with self.gpu_turn():
+            self.packed_prompt_owner, self.packed_prompt = None, {}
+            self.release_short_graphs()
+        gc.collect()
+
+    def finish_request(self, session, *, keep=False):
+        """Free what only an ended request used. The session is invalidated first unless ``keep`` (it serves the
+        next request of its conversation); then batches holding its decoder, the MTP graphs above the dense budget,
+        bound K/V that another long decoder makes redundant and the allocator's free blocks go."""
+        if not keep:
+            owner = session.packed_owner
+            if self.batch_worker is not None and session.run is not None:
+                self.batch_worker.discard_graphs_for(session.run)
+            session.invalidate()
+        with self.gpu_turn():
+            if not keep and self.packed_prompt_owner is owner:
+                self.packed_prompt_owner, self.packed_prompt = None, {}
+            if self.mtp_decoder is not None:
+                self.mtp_decoder.drop_graphs(self.dense_budget)
+                if self.other_long_decoder():
+                    self.release_bound_kv()
+            if torch.xpu.memory_reserved(self.device) - torch.xpu.memory_allocated(self.device) > IDLE_CACHE_BYTES:
+                self.stream.synchronize()
+                torch.xpu.empty_cache()
+
+    def other_long_decoder(self):
+        """Whether a decoder for the whole --context is alive besides the one using the bound K/V."""
+        rows = None if self.mtp_decoder is None else self.mtp_decoder.bound_rows
+        bound = set() if rows is None else {keys.data_ptr() for keys in rows.cache.keys.values()}
+        return any(not any(attention.keys.data_ptr() in bound for attention in run.attention.values())
+                   for run in list(self.long_decoders))
+
+    @contextmanager
+    def reserve_memory(self, need):
+        """Hold a request that is about to allocate ``need`` (a MemoryNeed: a decoder with K/V for the whole
+        --context, or the temporaries of a long prefill) until it fits in GPU memory beside the running requests.
+        The driver would otherwise let the allocation exceed VRAM and spill to system memory, which slows every
+        request on the GPU many times. Bound K/V nobody uses go before a new decoder is allocated; if the request
+        still does not fit, buffers kept only for reuse are dropped. A request with nothing else running always
+        proceeds, with a warning when it does not fit."""
+        if not need.bytes:
+            yield
+            return
+        base = need.bytes + self.first_request_bytes()
+        budget = self.memory_budget()
+        with self.memory_changed:
+            self.decoder_queue += 1
+        try:
+            with self.decoder_gate:
+                released, claim = False, need.claim
+                while True:
+                    if need.new_decoder and not claim:
+                        with self.gpu_turn():
+                            self.release_bound_kv()
+                    size = base + (need.packed_bytes if need.packed_bytes and not self.packed_prompt else 0)
+                    # The allocator's reserved memory bounds what is in use; measure exactly only when it is short.
+                    used = torch.xpu.memory_reserved(self.device) + self.device_overhead
+                    if used + self.pending_bytes + size > budget:
+                        used = self.device_used()
+                    with self.memory_changed:
+                        alone = self.active_requests <= 0 and not self.pending_bytes
+                        fits = used + self.pending_bytes + size <= budget
+                        if fits or (alone and released):
+                            self.pending_bytes += size
+                            break
+                    if not released:
+                        self.release_idle(keep_bound=claim or bool(need.claim_bytes))
+                        released = True
+                        if (not claim and need.claim_bytes and self.mtp_decoder is not None
+                                and self.mtp_decoder.claimable(self.capacity)):
+                            # The released session held the bound K/V: this request takes them over (as it
+                            # would have, had that session not been retained) instead of allocating a decoder.
+                            claim, base = True, need.claim_bytes + self.first_request_bytes()
+                        continue
+                    with self.memory_changed:
+                        self.memory_changed.wait(timeout=1.0)
+                    released = False
+        finally:
+            with self.memory_changed:
+                self.decoder_queue -= 1
+        if not fits:
+            print(f"KiloArc warning: a request needs about {size/2**30:.1f} GiB of GPU memory and "
+                  f"{max(0, budget-used)/2**30:.1f} GiB are free; it runs anyway and may spill to system memory, "
+                  f"which is slow", file=sys.stderr, flush=True)
+        try:
+            yield
+        finally:
+            with self.memory_changed:
+                self.pending_bytes -= size
+                self.memory_changed.notify_all()
+
+    @contextmanager
+    def try_reserve_memory(self, need):
+        """Like reserve_memory, for memory a running request may do without (MTP's graphs when it speculates
+        again): yields whether ``need`` fits beside the others, never waits and never runs past the budget. It does
+        not take the gate's lock, which a request waiting for memory holds while it waits (that request counts
+        what is reserved here); idle buffers are released once, unless such a request has released them already."""
+        if not need.bytes:
+            yield True
+            return
+        size = need.bytes + self.first_request_bytes()
+        budget = self.memory_budget()
+
+        def reserve():
+            used = torch.xpu.memory_reserved(self.device) + self.device_overhead
+            if used + self.pending_bytes + size > budget:
+                used = self.device_used()
+            with self.memory_changed:
+                if used + self.pending_bytes + size > budget:
+                    return False
+                self.pending_bytes += size
+                return True
+
+        if need.new_decoder:
+            with self.gpu_turn():
+                self.release_bound_kv()
+        granted = reserve()
+        if not granted and self.decoder_gate.acquire(blocking=False):
+            try:
+                self.release_idle()
+            finally:
+                self.decoder_gate.release()
+            granted = reserve()
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self.memory_changed:
+                    self.pending_bytes -= size
+                    self.memory_changed.notify_all()
+
+    def memory_released(self):
+        with self.memory_changed:
+            self.memory_changed.notify_all()
+
+    def first_request_bytes(self):
+        """Memory the first request allocates once when the engine did not warm up (the command line)."""
+        return MemoryModel.first_request(fresh=self.shared is None,
+                                         mtp_layer=self.mtp_kernel is not None and self.mtp_decoder is None)
+
+    def idle_memory(self):
+        """Device memory the memory gate finds in use when a long request arrives with nothing else running and
+        memory is short, once it has released what is kept only for reuse (the short-prompt graphs here): the
+        allocations that stay, the driver's memory beyond the allocator and the free blocks the allocator keeps
+        after emptying its cache, counted as RESIDUAL_SLACK_BYTES unless more is measured."""
+        used = self.device_used()
+        reserved = torch.xpu.memory_reserved(self.device)
+        allocated = torch.xpu.memory_allocated(self.device)
+        graphs = tuple(self.short_graphs.values()) if self.short_graphs else ()
+        kept = allocated - sum(graph.bytes for graph in graphs)
+        # The graphs' pools hold free blocks of their own, which go with them.
+        pools = sum(max(0, getattr(graph, "reserved_bytes", 0) - graph.bytes) for graph in graphs)
+        slack = reserved - allocated - pools
+        return kept + (used - reserved) + max(RESIDUAL_SLACK_BYTES, slack)
 
     def context_limit(self):
-        """Largest --context one request can use on this GPU, from the memory left after loading."""
-        total = torch.xpu.get_device_properties(self.device).total_memory
-        free = total - torch.xpu.memory_reserved(self.device) - CONTEXT_FIXED_BYTES - CONTEXT_MARGIN_BYTES
-        tokens = max(0, free) // context_bytes_per_token()
-        return min(int(tokens) // 1024 * 1024, self.model.config.max_position_embeddings)
+        """Largest --context whose single request the memory gate admits on this GPU, as on a server started with
+        that --context: the memory in use with nothing running (idle_memory) and what a first request sets up once
+        without warm-up, plus that request's need as the gate counts it. With --mtp a warmed server keeps the K/V
+        and verification graph of the whole --context bound (a long request takes them over): their size follows
+        --context, so the estimate counts them at the --context it tries. An engine started with a --context within
+        the dense budget has none bound; the estimate then counts the ones a longer --context would bind."""
+        model, mtp = self.memory_model, self.mtp_kernel is not None
+        speculative = self.mtp_decoder
+        if self.sparse:
+            claim = speculative is not None and speculative.claimable(self.capacity)
+        else:
+            claim = speculative is not None and speculative.share_decoder_kv
+        bound = self.capacity if claim and self.sparse else 0
+        base = self.idle_memory() + self.first_request_bytes()
+        budget = self.memory_budget()
+
+        def fits(tokens):
+            taken = claim and tokens > model.dense_budget
+            kept = base
+            if taken:
+                kept += (model.kv_bytes_per_slot * (tokens - bound)
+                         + model.rows_graph(tokens) - model.rows_graph(bound))
+            return kept + model.fresh_request(tokens, mtp=mtp, claim=taken) <= budget
+
+        low, high = 0, self.model.config.max_position_embeddings
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(middle):
+                low = middle
+            else:
+                high = middle - 1
+        return low // 1024 * 1024
 
     def report_context(self, stream=None):
-        import sys
         limit = self.context_limit()
         print(f"KiloArc context: {self.capacity:,} tokens per request (--context); this GPU fits about "
               f"{limit:,} tokens for a single request", file=stream or sys.stderr, flush=True)
@@ -326,7 +703,12 @@ class TextEngine:
             return self._vision.prompt(messages, images, **chat)
 
     def append_sparse(self, ids, cache=None, position=0, visual=None, *, attention=None,
-                      packed_owner=None, decode_kv=None):
+                      packed_owner=None, decode_kv=None, checkpoint=None, own_packed=False, full_visual=False):
+        """Prefill ``ids`` from ``position`` in chunks: up to the dense budget, then ``sparse_chunk`` rows.
+
+        ``checkpoint(end, cache)`` is called after each chunk. ``own_packed``: a continuation packs the prompt's
+        K/V into a workspace of its own, as a fresh prefill with MTP does. ``full_visual``: a continuation embeds
+        the whole prompt with its images, as a fresh prefill does, and uses the rows from ``position`` on."""
         buffers = None
         if (position+len(ids)>self.dense_budget and (not position or attention is not None)
                 and getattr(self.ops,"sparse_prompt_strided",None) is not None):
@@ -348,8 +730,8 @@ class TextEngine:
         kv_slots = self.capacity if decode_kv is not None else position+len(ids)
         continuation = ChunkPrefill(self.model,self.ops,self.capacity,cache=cache,position=position,allow_sparse=True,
                                     fixed_kv=buffers,kv_slots=kv_slots,packed_kv=packed,
-                                    packed_slots=position+len(ids))
-        embedded = None if visual is None or position else self._vision.embed(visual)
+                                    packed_slots=position+len(ids),own_packed=own_packed and packed is None)
+        embedded = None if visual is None or (position and not full_visual) else self._vision.embed(visual)
         positions = None if visual is None else visual.positions.to(self.device)
         with deterministic_prefill_mode(self.deterministic):
             offset = 0
@@ -360,6 +742,8 @@ class TextEngine:
                     ids[offset:offset+take], position_ids=None if positions is None else positions[..., at:at+take],
                     inputs_embeds=None if embedded is None else embedded[:, at:at+take])
                 offset += take
+                if checkpoint is not None:
+                    checkpoint(at+take, continuation.cache)
                 self.trim_cache()
         return continuation.cache, hidden[:, -1]
 
@@ -367,10 +751,13 @@ class TextEngine:
         # Each long-prompt chunk asks for slightly larger temporary buffers, so
         # the caching allocator keeps growing. The driver lets allocations
         # exceed VRAM by spilling to system memory, which makes every later
-        # step slow; return cached blocks before that happens.
+        # step slow; return cached blocks before that happens. The growth happens
+        # within a chunk (at 196K tokens the allocator held 6.7 GiB more than was in
+        # use and passed VRAM), so trim once reserved memory is within a chunk's
+        # growth of the ceiling, not only past it.
         if self.memory_ceiling is None:
             self.memory_ceiling = (torch.xpu.get_device_properties(self.device).total_memory
-                                   - CONTEXT_MARGIN_BYTES)
+                                   - CONTEXT_MARGIN_BYTES - TRIM_HEADROOM_BYTES)
         if torch.xpu.memory_reserved(self.device) > self.memory_ceiling:
             torch.xpu.empty_cache()
 
@@ -384,15 +771,25 @@ class TextEngine:
         return self.short_graphs is not None and visual is None and 1 <= length <= min(16,self.capacity)
 
     def prefill(self, ids, visual=None, *, attention=None, packed_owner=None,
-                capture_short=True, decode_kv=None, mixer_hook=None):
-        """``mixer_hook`` sees the input of the final mixer, as a forward pre-hook would."""
+                capture_short=True, decode_kv=None, mixer_hook=None, checkpoint=None):
+        """``mixer_hook`` sees the input of the final mixer, as a forward pre-hook would; ``checkpoint`` is
+        called after each chunk of a long prompt (see append_sparse)."""
         self.prepare()
         length = len(ids)
         if capture_short and self.short_graph(length, visual):
             graph = self.short_graphs.get(length)
             if graph is None or (mixer_hook is not None and graph.mixer_input is None):
                 keep = self.mtp_kernel is not None or mixer_hook is not None
+                # What dropping the graph frees (allocations, and device memory with its pool), for the startup
+                # estimate: measured with the allocator's free blocks returned before and after.
+                self.stream.synchronize()
+                torch.xpu.empty_cache()
+                allocated, reserved = torch.xpu.memory_allocated(self.device), torch.xpu.memory_reserved(self.device)
                 graph = self.short_graphs[length] = ShortTextGraph(self, ids, keep_mixer_input=keep)
+                self.stream.synchronize()
+                torch.xpu.empty_cache()
+                graph.bytes = max(0, torch.xpu.memory_allocated(self.device) - allocated)
+                graph.reserved_bytes = max(0, torch.xpu.memory_reserved(self.device) - reserved)
             result = graph.prefill(ids)
             if mixer_hook is not None:
                 mixer_hook(None, (graph.mixer_input.clone(),))
@@ -400,15 +797,16 @@ class TextEngine:
         handle = (None if mixer_hook is None
                   else self.model.hyper_connection_mixer.register_forward_pre_hook(mixer_hook))
         try:
-            return self._prefill(ids, visual, attention=attention, packed_owner=packed_owner, decode_kv=decode_kv)
+            return self._prefill(ids, visual, attention=attention, packed_owner=packed_owner, decode_kv=decode_kv,
+                                 checkpoint=checkpoint)
         finally:
             if handle is not None:
                 handle.remove()
 
-    def _prefill(self, ids, visual, *, attention, packed_owner, decode_kv):
+    def _prefill(self, ids, visual, *, attention, packed_owner, decode_kv, checkpoint=None):
         if self.sparse:
             cache, last = self.append_sparse(ids,visual=visual,attention=attention,
-                                             packed_owner=packed_owner,decode_kv=decode_kv)
+                                             packed_owner=packed_owner,decode_kv=decode_kv,checkpoint=checkpoint)
             return cache, last
         with deterministic_prefill_mode(self.deterministic and len(ids)>=17):
             if visual is not None:
@@ -462,6 +860,14 @@ class TextEngine:
                 ids = PROMPT[:min(len(PROMPT), self.capacity-2)]
                 cache, _ = self.prefill(ids, capture_short=False)
                 self.speculative_decoder().warmup(cache, ids)
+                # The warm-up requests above filled the MTP graph caches before the warmed graphs existed:
+                # those entries duplicate warmed sizes or exceed the dense budget.
+                self.mtp_decoder.drop_graphs()
+        del session
+        gc.collect()
+        with self.gpu_turn():
+            self.stream.synchronize()
+            torch.xpu.empty_cache()
 
     def session(self):
         return TextSession(self)
@@ -482,21 +888,33 @@ class TextSession:
         self.sample_logits = self.sample_host = None
         self.controls, self.control_features, self.control_buffers = None, Features(), None
         self.spare_uniforms = deque()
-        self.mtp_resume = self.pending_residual = None
-        self.mtp_room = 0
+        self.mtp_resume = self.pending_residual = self.mtp_capture = None
+        self.mtp_room = self.request_end = self.mtp_resumes = 0
+        # With prefix reuse and capture: the checkpoint resumed from carries draft state.
+        self.restore_draft = False
         self.token_logprobs = []
+        # Set by an owner that ends each request through TextEngine.finish_request (the HTTP server).
+        self.managed = False
+        # Prefix reuse (anonymous HTTP conversations): the checkpoints of the last long prompt, and the boundary
+        # the next request resumes from (0: none).
+        self.checkpoints = None
+        self.restore_to = 0
 
     def invalidate(self):
         self.cached.clear()
         self.packed_owner = object()
-        self.mtp_seed = self.speculation = None
+        self.restore_to = 0
+        if self.checkpoints is not None:
+            self.checkpoints.clear()
+        self.mtp_seed = self.speculation = self.mtp_capture = None
+        self.mtp_resume = self.pending_residual = None
         self.run = self.graph = self.last_hidden = self.uniform = None
         self.decode_token = self.decode_ready = None
         self.sample_logits = self.sample_host = None
 
-    def _start(self, ids, slots, sampling, visual, *, mtp=False, prepared=None):
+    def _layout(self, ids, slots, visual, mtp):
+        """Index deferral, decoder capacity and slots of a request; whether it reuses the session's decoder."""
         engine = self.engine
-        self.target_slots = slots
         # A short prompt is prefilled by the captured graph, which defers its index, also
         # with MTP. Such a decoder then indexes each later position as it decodes it.
         short_mtp = mtp and engine.short_graph(len(ids),visual)
@@ -505,17 +923,231 @@ class TextSession:
         if defer_index and ((len(ids) < engine.dense_budget and not mtp) or slots <= engine.dense_budget):
             capacity = engine.dense_budget
             slots = min(slots, capacity)
-        visual_id = None if visual is None else visual.identity
-        same_prefix = ids[:len(self.cached)] == self.cached and visual_id == self.visual_id
-        reused = len(self.cached) if self.run is not None and same_prefix else 0
         delta = 0 if visual is None else visual.delta
         reuse_buffers = (self.run is not None and self.rope_delta == delta
                          and self.run.slot_positions.numel() == capacity
                          and self.defer_index == defer_index and self.use_dense_av == (not mtp))
+        return short_mtp, defer_index, capacity, slots, reuse_buffers
+
+    def _prefills_into_decoder(self, ids, reuse_buffers):
+        """Whether a long prompt is written straight into the K/V of a new decoder for the whole --context."""
+        engine = self.engine
+        return (engine.sparse and not reuse_buffers and len(ids) > engine.dense_budget
+                and getattr(engine.ops, "sparse_prompt_strided", None) is not None)
+
+    def _memory_need(self, ids, slots, visual, mtp, capture=False):
+        """What this request allocates from its prefill to its first verification step, when that is a decoder
+        for the whole --context or a prefill past the dense budget; otherwise nothing is counted. ``capture``: a
+        request without MTP that builds draft state during its prefill, to speculate once it decodes alone."""
+        engine = self.engine
+        if self.restore_to:
+            return self._resume_need(ids, slots, mtp, capture)
+        _, _, capacity, slots, reuse_buffers = self._layout(ids, slots, visual, mtp)
+        same_prefix = (ids[:len(self.cached)] == self.cached
+                       and (None if visual is None else visual.identity) == self.visual_id)
+        reused = len(self.cached) if self.run is not None and same_prefix else 0
+        prompt = len(ids) - reused
+        decoder = capacity if capacity > engine.dense_budget and not reuse_buffers else 0
+        if not decoder and prompt <= engine.dense_budget:
+            return MemoryNeed()
+        into_decoder = not reused and self._prefills_into_decoder(ids, reuse_buffers)
+        speculative = engine.mtp_decoder
+        claim = bool(mtp and decoder and into_decoder and speculative is not None
+                     and speculative.claimable(engine.capacity))
+        rows = None if speculative is None else speculative.bound_rows
+        could_claim = bool(mtp and decoder and into_decoder and rows is not None and speculative.share_decoder_kv
+                           and rows.capacity == engine.capacity)
+        hooks = tuple(getattr(engine, "claim_hooks", ()))
+        if could_claim and not claim and hooks:
+            # An idle conversation kept for prefix reuse holds the bound K/V: it gives them up, so that this request
+            # neither allocates a second decoder for the whole --context nor waits for the memory gate to free one.
+            for hook in hooks:
+                hook()
+            claim = speculative.claimable(engine.capacity)
+        packed = shared = 0
+        if into_decoder and len(ids) >= 8192:
+            # MTP requests pack their prompt into a workspace of their own; others share the engine's,
+            # which covers the whole --context once allocated.
+            packed = len(ids) if mtp else (0 if engine.packed_prompt else engine.capacity)
+            if not mtp and engine.packed_prompt:
+                shared = engine.memory_model.packed_bytes_per_token * engine.capacity
+        long_mtp = mtp and slots > engine.dense_budget
+        # A continuation that cannot keep its decoder (another attention mode) gathers the cached K/V and the new
+        # rows into one copy, which the new decoder then takes in.
+        layout = dict(decoder_slots=decoder, prompt=len(ids), start=reused, packed_slots=packed,
+                      seed_tokens=prompt if mtp or capture else 0, mtp_slots=slots if long_mtp else 0,
+                      copy_slots=len(ids) if reused and decoder else 0)
+        size = engine.memory_model.need(claim=claim, rows_slots=decoder if long_mtp and not claim else 0, **layout)
+        claim_bytes = 0
+        if could_claim and not claim:
+            # Bound K/V held by a retained session (an anonymous conversation kept for prefix reuse): if the gate
+            # releases that session, this request takes them over as it would without retention.
+            claim_bytes = engine.memory_model.need(claim=True, **layout)
+        return MemoryNeed(size, new_decoder=bool(decoder) and not claim, claim=claim, claim_bytes=claim_bytes,
+                          packed_bytes=shared)
+
+    def enable_prefix_reuse(self):
+        """Keep checkpoints of this session's long prompts, so that a later request whose prompt shares a prefix
+        resumes from them instead of prefilling it again (see qwen4_prefix). Such a session never continues its
+        cached history as it stands: each request either resumes from a checkpoint, bit-identical to a fresh
+        prefill, or starts afresh."""
+        engine = self.engine
+        if engine.prefix_reuse and self.checkpoints is None:
+            self.checkpoints = Checkpoints(engine.attention_ids, first=engine.dense_budget, chunk=engine.sparse_chunk)
+
+    def reuse_length(self, ids, visual=None):
+        """The prompt positions a request for ``ids`` would resume from in this session (0: none)."""
+        if self.checkpoints is None or self.run is None:
+            return 0
+        return self.checkpoints.boundary_for(ids, None if visual is None else visual.identity,
+                                             0 if visual is None else visual.delta, mtp=False)
+
+    def _plan_reuse(self, ids, slots, visual, mtp, capture=False):
+        """Choose the checkpoint a request resumes from; without one, start as a new session does."""
+        engine = self.engine
+        position = 0
+        self.restore_draft = False
+        if self.run is not None and self.checkpoints is not None:
+            delta = 0 if visual is None else visual.delta
+            visual_id = None if visual is None else visual.identity
+            position = self.checkpoints.boundary_for(ids, visual_id, delta, mtp=mtp)
+            # A request that captures draft state continues the draft from the checkpoint when it has it.
+            self.restore_draft = (capture and position > 0 and getattr(engine.ops, "prepare_draft_kv", None) is not None
+                                  and self.checkpoints.boundary_for(ids, visual_id, delta, mtp=True) == position)
+            _, _, capacity, slots, _ = self._layout(ids, slots, visual, mtp)
+            # The decoder must be one a fresh request of this prompt would get (it keeps the K/V before the
+            # checkpoint); its attention mode follows MTP and is set again on resuming.
+            if not (self.run.slot_positions.numel() == capacity > engine.dense_budget and slots > engine.dense_budget
+                    and self.rope_delta == delta and self.checkpoints.matches(position, self.run.cache)
+                    and (not mtp or getattr(engine.ops, "prepare_draft_kv", None) is not None)):
+                position = 0
+        self.restore_to = position
+        if position:
+            self.cached = list(ids[:position])
+        elif self.run is not None:
+            if engine.batch_worker is not None:
+                engine.batch_worker.discard_graphs_for(self.run)
+            self.invalidate()
+        return position
+
+    def _resume_need(self, ids, slots, mtp, capture=False):
+        """GPU memory a resumed request allocates: the prefill of the rest of the prompt (sparse chunks from the
+        checkpoint), the packed workspace a fresh prefill would use, with MTP (or capture) the draft state of the
+        whole prompt (restored before the checkpoint, prefilled after it) and with MTP the request's draft graph
+        and, unless bound to its decoder, its verification graph."""
+        engine = self.engine
+        position = self.restore_to
+        long_mtp = mtp and slots > engine.dense_budget
+        packed = len(ids) if mtp else (0 if engine.packed_prompt else engine.capacity)
+        # The engine's shared workspace, if it exists, is counted apart: the gate may release it first.
+        shared = engine.memory_model.packed_bytes_per_token * engine.capacity if not mtp and not packed else 0
+        rows = 0
+        if long_mtp:
+            speculative = engine.mtp_decoder
+            bound = speculative is not None and speculative._bound(self.run, slots, engine.mtp_drafts+1) is not None
+            rows = 0 if bound else self.run.slot_positions.numel()
+        draft = mtp or (capture and self.restore_draft)
+        return MemoryNeed(engine.memory_model.need(prompt=len(ids), start=position, packed_slots=packed,
+                                                   seed_tokens=len(ids) if draft else 0,
+                                                   mtp_slots=slots if long_mtp else 0, rows_slots=rows),
+                          packed_bytes=shared)
+
+    def _set_attention_mode(self, use_dense_av):
+        self.use_dense_av = use_dense_av
+        for attention in self.run.attention.values():
+            attention.use_dense_av = use_dense_av
+            attention.compatible_av = not use_dense_av
+
+    def _resume(self, ids, slots, sampling, visual, *, mtp, capture=False):
+        """Prefill ``ids`` from the checkpoint at ``restore_to``: the decoder keeps the K/V and compressed index
+        before it, the saved state replaces the rest, and the remaining prompt runs in the chunks of a fresh
+        prefill, so the result equals prefilling ``ids`` in a new session."""
+        engine = self.engine
+        position, self.restore_to = self.restore_to, 0
+        self.target_slots = slots
+        _, _, _, slots, _ = self._layout(ids, slots, visual, mtp)
+        visual_id = None if visual is None else visual.identity
+        delta = 0 if visual is None else visual.delta
+        checkpoints = self.checkpoints
+        # Cut the K/V views and the index back to the checkpoint, restore the state saved there and the PLE
+        # n-gram context.
+        cache = self._cache_prefix(position)
+        checkpoints.restore(position, cache)
+        self._restore_ple_context(cache, position)
+        if not mtp and engine.packed_prompt_owner is self.packed_owner:
+            # The engine's packed workspace covers this session's earlier prompt: keep only what precedes the
+            # checkpoint (packing is a layout change: the packed prefix is the same).
+            engine.packed_prompt = {i: (keys, values, min(covered, position))
+                                    for i, (keys, values, covered) in engine.packed_prompt.items()}
+        draft = handle = None
+        capture = capture and self.restore_draft
+        if mtp or capture:
+            # Seed the draft prefill with the draft state at the checkpoint; it continues on the same grid.
+            engine.prepare()
+            draft = engine.speculative_decoder().draft_prefill(ids, self.target_slots)
+            checkpoints.restore_draft(position, draft, engine.device)
+            handle = engine.model.hyper_connection_mixer.register_forward_pre_hook(draft.capture)
+        checkpoints.begin(ids, visual_id, delta, position)
+        try:
+            # As in a fresh prefill: with MTP the prompt is packed into a workspace of its own, without MTP into
+            # the engine's shared one.
+            cache, self.last_hidden = engine.append_sparse(
+                ids[position:], cache, position, visual, attention=self.run.attention,
+                packed_owner=None if mtp else self.packed_owner, own_packed=mtp, full_visual=True,
+                checkpoint=partial(checkpoints.take, draft=draft))
+        finally:
+            if handle is not None:
+                handle.remove()
+        if draft is not None:
+            residual, prefilled = draft.finish()
+            checkpoints.keep_draft(prefilled, position)
+            if mtp:
+                self.mtp_seed = cache, residual, prefilled
+            else:
+                self._capture(prefilled, residual, [])
+        self.run.reset(cache, retained=position)
+        self._set_attention_mode(not mtp)
+        self.graph = None
+        self.decode_revision += 1
+        self.run.positions = self.run.slot_positions[:slots]
+        # As after a fresh prefill: length-limited views of the decoder's K/V.
+        for i, attention in self.run.attention.items():
+            layer = self.run.cache.layers[i]
+            layer.keys, layer.values = attention.keys[:, :, :len(ids)], attention.values[:, :, :len(ids)]
+        self.cached, self.sampling, self.visual_id = ids.copy(), sampling, visual_id
+        self.control_features = self.features
+        self.rope_delta = delta
+        return position
+
+    def _start(self, ids, slots, sampling, visual, *, mtp=False, capture=False, prepared=None):
+        """``capture``: without MTP, build the draft state of the prompt as MTP would (observing the prefill, whose
+        arithmetic is unchanged), so that the request can speculate once it decodes alone."""
+        engine = self.engine
+        self.target_slots = slots
+        if self.restore_to:
+            return self._resume(ids, slots, sampling, visual, mtp=mtp, capture=capture)
+        short_mtp, defer_index, capacity, slots, reuse_buffers = self._layout(ids, slots, visual, mtp)
+        visual_id = None if visual is None else visual.identity
+        same_prefix = ids[:len(self.cached)] == self.cached and visual_id == self.visual_id
+        reused = len(self.cached) if self.run is not None and same_prefix else 0
+        delta = 0 if visual is None else visual.delta
         attention = self.run.attention if reuse_buffers else None
         decode_kv = None
         claimed = False
         short = False
+        checkpoint = draft = None
+        if (self.checkpoints is not None and not reused and prepared is None
+                and self._prefills_into_decoder(ids, reuse_buffers)):
+            # A fresh long prefill of an anonymous conversation: save its state at each chunk boundary.
+            self.checkpoints.begin(ids, visual_id, delta, 0)
+            checkpoint = lambda position, cache: self.checkpoints.take(position, cache, draft)
+        elif self.checkpoints is not None:
+            self.checkpoints.clear()
+        if capacity > engine.dense_budget and not reuse_buffers:
+            # A new decoder for the whole --context: unused bound K/V go first, unless this request takes them.
+            if not (mtp and not reused and prepared is None and self._prefills_into_decoder(ids, reuse_buffers)
+                    and engine.mtp_decoder is not None and engine.mtp_decoder.claimable(engine.capacity)):
+                engine.release_bound_kv()
         if reused == len(ids):
             cache = self.run.cache if reuse_buffers else self._cache_prefix(reused)
         elif reused:
@@ -532,7 +1164,9 @@ class TextSession:
                 with deterministic_prefill_mode(engine.deterministic):
                     self.last_hidden = continuation.append(ids[reused:], position_ids=positions)[:, -1]
         elif prepared is not None:
-            cache,self.last_hidden = prepared
+            cache,self.last_hidden,rows = prepared
+            if capture and rows is not None:
+                self._capture(None, rows, ids[1:])
         elif mtp:
             # Warm the shared decoder before capturing this request's rows.
             engine.prepare()
@@ -540,8 +1174,7 @@ class TextSession:
             # rows outlives the prefill.
             draft = engine.speculative_decoder().draft_prefill(ids, slots)
             residual, offset = None, 0
-            if (engine.sparse and attention is None and len(ids)>engine.dense_budget
-                    and getattr(engine.ops,"sparse_prompt_strided",None) is not None):
+            if self._prefills_into_decoder(ids, reuse_buffers):
                 # Allocate the full decode KV during prefill, so decode can
                 # take ownership without retaining a second full prefix. The K/V of an
                 # ended long MTP request are reused, with their verification graph.
@@ -566,15 +1199,33 @@ class TextSession:
             short = short_mtp and (defer_index or not engine.defer_index)
             cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,capture_short=short,
                                                      decode_kv=decode_kv,
-                                                     mixer_hook=capture if draft is None else draft.capture)
+                                                     mixer_hook=capture if draft is None else draft.capture,
+                                                     checkpoint=checkpoint)
             prefilled = None
             if draft is not None:
                 residual, prefilled = draft.finish()
+                if checkpoint is not None:
+                    self.checkpoints.keep_draft(prefilled, 0)
             elif offset!=len(ids):
                 raise RuntimeError("MTP prefill did not capture every request position")
             self.mtp_seed = cache, residual, prefilled
         else:
-            cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,packed_owner=self.packed_owner)
+            if (engine.sparse and attention is None and capacity>engine.dense_budget and len(ids)>engine.dense_budget
+                    and getattr(engine.ops,"sparse_prompt_strided",None) is not None):
+                # Prefill writes the prompt into the decoder's K/V, which the decoder then owns: the end of a
+                # long prefill does not hold a second copy of the prompt's K/V (as with MTP above).
+                decode_kv = {}
+            if capture:
+                engine.prepare()
+                draft = engine.speculative_decoder().draft_prefill(ids, self.target_slots)
+            cache,self.last_hidden = engine.prefill(ids,visual,attention=attention,packed_owner=self.packed_owner,
+                                                     decode_kv=decode_kv,checkpoint=checkpoint,
+                                                     mixer_hook=None if draft is None else draft.capture)
+            if draft is not None:
+                residual, prefilled = draft.finish()
+                if checkpoint is not None:
+                    self.checkpoints.keep_draft(prefilled, 0)
+                self._capture(prefilled, residual, [])
         if reuse_buffers:
             if reused != len(ids):
                 self.run.reset(cache, retained=reused)
@@ -650,6 +1301,8 @@ class TextSession:
         self.run = ShortDecode(engine.model, engine.head, cache, capacity, engine.ops,
                                slots, mapped_decode=True, shared=engine.shared,
                                allow_sparse=engine.sparse, defer_index=defer_index,decode_kv=decode_kv)
+        if capacity > engine.dense_budget:
+            engine.long_decoders.add(self.run)
         for attention in self.run.attention.values():
             attention.use_dense_av = use_dense_av
             attention.compatible_av = not use_dense_av
@@ -679,6 +1332,7 @@ class TextSession:
                 or self.run.positions.numel() > budget or len(self.cached) < budget):
             return
         cache = self._cache_prefix(budget)
+        self.engine.release_bound_kv()
         self._new_decode(cache, self.engine.capacity, self.target_slots, self.rope_delta,
                          defer_index=True, use_dense_av=self.use_dense_av)
 
@@ -763,28 +1417,167 @@ class TextSession:
             return self.spare_uniforms.popleft()
         return min(rng.random(),1-2**-24)
 
+    def _promotes(self):
+        """Whether the next decode step replaces the dense decoder with one for the whole --context."""
+        budget = self.engine.dense_budget
+        return (self.defer_index and self.target_slots > budget
+                and self.run.positions.numel() <= budget and len(self.cached) >= budget)
+
     def _next(self, token, remaining, sampling, rng, worker):
+        if not self._promotes():
+            return self._step(token, remaining, sampling, rng, worker)
+        with ExitStack() as stack:
+            # Wait for GPU memory outside the batch roster: the others in its group would wait for this step.
+            with worker.paused(self) if worker is not None else nullcontext():
+                engine = self.engine
+                need = MemoryNeed(engine.memory_model.decoder(engine.capacity), new_decoder=True)
+                stack.enter_context(engine.reserve_memory(need))
+            return self._step(token, remaining, sampling, rng, worker, promoting=True)
+
+    def _suspend_speculation(self, token):
+        """The draft state a speculating request (or one whose seed is not used yet) keeps while it decodes with
+        others, to speculate again once it is alone; ``token`` is the next input."""
+        speculative = self.engine.speculative_decoder()
+        if self.speculation is not None:
+            return speculative.suspend(self.speculation)
+        _, residual, prefilled = self.mtp_seed
+        if prefilled is not None:
+            # The draft prefill covers every prompt position but the last, whose row follows.
+            return speculative.waiting(self.run.positions.numel(), prefilled, residual, [token])
+        # Without the draft K/V kernel the seed is the rows of every prompt position: they are folded into the draft
+        # state as decoded rows are.
+        return speculative.waiting(self.run.positions.numel(), None, residual, self.cached[1:] + [token])
+
+    def _capture(self, seed, rows, following):
+        """Draft state built during a prefill without MTP; generate adds the first token."""
+        self.mtp_capture = seed, rows, list(following)
+
+    def _drop_waiting(self):
+        """Forget the state kept for speculating again; a held draft graph goes back to the cache."""
+        state, self.mtp_resume, self.pending_residual = self.mtp_resume, None, None
+        if state is not None and state.graph is not None and self.engine.mtp_decoder is not None:
+            with self.engine.gpu_turn():
+                self.engine.mtp_decoder.give_back(state)
+
+    def _reslot(self):
+        """Room for the draft rows of a verification step past the generation limit, when the request was set up
+        without it: more slots of the decoder it has (attention depends only on the causal length). A short
+        request's dense decoder is not replaced for it; such a request does not speculate over its last tokens."""
         engine = self.engine
-        if (self.mtp_resume is not None and self.speculation is None and engine.active_requests<=1
-                and remaining+self.mtp_room>=engine.mtp_drafts+1):
-            # Alone again after concurrent requests: continue speculating from here.
+        drafts = engine.mtp_drafts
+        if self.mtp_room >= drafts:
+            return
+        slots = min(engine.capacity, (self.request_end + drafts + 63) // 64 * 64)
+        if slots <= self.target_slots or (slots > self.run.slot_positions.numel()
+                                          and self.target_slots <= engine.dense_budget):
+            return
+        self.target_slots, self.mtp_room = slots, slots - self.request_end
+        self.mtp_resume.capacity = slots
+        if slots <= self.run.slot_positions.numel():
+            self.run.positions = self.run.slot_positions[:slots]
+            self.graph = None
+            self.decode_revision += 1
+
+    def _speculate_need(self, sampling, *, promoting=False):
+        """What speculating again allocates: the decoder for the whole --context when the request decodes on the
+        dense one (unless the caller reserved it), the draft graph and the verification graph of the request's
+        slots unless it has them, and the growth of its draft state."""
+        from qwen4_speculative import MTP_RESUME_SLACK_BYTES
+        engine, state = self.engine, self.mtp_resume
+        speculative = engine.speculative_decoder()
+        slots, budget = self.target_slots, engine.dense_budget
+        promote = self.run.slot_positions.numel() < slots
+        size = state.growth_bytes()
+        if promote and not promoting:
+            size += engine.memory_model.decoder(engine.capacity)
+        if slots > budget:
+            if state.graph is None or state.graph.capacity != slots:
+                size += MTP_DRAFT_BYTES_PER_SLOT * slots
+            if engine.mtp_drafts > 1 or not sampling.greedy or self.rope_delta:
+                if promote or speculative._bound(self.run, slots, engine.mtp_drafts + 1) is None:
+                    size += engine.memory_model.rows_graph(engine.capacity)
+            elif slots not in speculative.warm_targets and slots not in speculative.graphs:
+                # One draft per step verifies on a pair graph with K/V of its own.
+                size += engine.memory_model.decoder(slots)
+        if size:
+            size += MTP_RESUME_SLACK_BYTES
+        return MemoryNeed(size, new_decoder=promote and not promoting)
+
+    def _resume_speculation(self, token, remaining, sampling, rng, worker, *, promoting=False):
+        """Speculate again once the request decodes alone. Returns the step's tokens, or None to decode without MTP
+        (the state is dropped when memory or the verification graph does not allow it)."""
+        engine = self.engine
+        self._reslot()
+        if remaining + self.mtp_room < engine.mtp_drafts + 1:
+            return None
+        state = self.mtp_resume
+        if state.length != len(self.cached) or not state.ids or state.ids[-1] != token:
+            self._drop_waiting()
+            return None
+        need = self._speculate_need(sampling, promoting=promoting)
+        promote = self.run.slot_positions.numel() < self.target_slots
+        if promote and engine.batch_worker is not None:
+            # Batches hold the dense decoder that is replaced.
+            engine.batch_worker.discard_graphs_for(self.run)
+        with engine.try_reserve_memory(need) as granted:
+            if not granted:
+                self.mtp_stop = "memory"
+                print(f"KiloArc: a request continues without MTP: speculating again needs about "
+                      f"{need.bytes/2**30:.1f} GiB of GPU memory more", file=sys.stderr, flush=True)
+                self._drop_waiting()
+                return None
             with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
                 started = perf_counter()
-                self.speculation = engine.speculative_decoder().resume(
-                    self.run,self.cached,self.mtp_resume,token,spare=self.spare_uniforms,
-                    sampling=sampling,rng=rng,small_sampler=engine.small_sampler,rope_delta=self.rope_delta)
+                if promote:
+                    self._promote(len(self.cached))
+                state.fold()
+                if self.run.positions.numel() > engine.dense_budget:
+                    # Past the dense budget a decoder indexes each position as it decodes it: nothing is deferred.
+                    for attention in self.run.attention.values():
+                        attention.indexed_length = max(attention.indexed_length, len(self.cached))
+                # The verification graph starts from the decoder's state; deferred index rows are indexed first,
+                # with the arithmetic single-step decoding uses.
+                cache = self._cache_prefix(len(self.cached))
+                self.speculation = engine.speculative_decoder().request(
+                    self.run, cache, self.cached, state.rows[0], token, prefilled=state.seed, draft=state.graph,
+                    sampling=sampling, rng=rng, small_sampler=engine.small_sampler, rope_delta=self.rope_delta,
+                    owner=self)
+                self.mtp_resume = self.pending_residual = None
                 self.mtp_setup_s += perf_counter()-started
-                self.mtp_resume = None
-                if self.speculation is not None:
-                    self.mtp_stop = None
-                    return self.speculation.step(token,remaining)
+                if self.speculation is None:
+                    self.mtp_stop = "unsupported"
+                    return None
+                if isinstance(getattr(self.speculation, "uniforms", None), deque) and self.spare_uniforms:
+                    # Numbers drawn by an earlier speculation and not used come first.
+                    self.speculation.uniforms = self.spare_uniforms
+                    self.spare_uniforms = deque()
+                self.mtp_resumes += 1
+                self.mtp_stop = None
+                return self.speculation.step(token, remaining)
+
+    def _promote(self, length):
+        """Replace the dense decoder by one for the whole --context at ``length`` committed positions."""
+        cache = self._cache_prefix(length)
+        self.engine.release_bound_kv()
+        self._new_decode(cache, self.engine.capacity, self.target_slots, self.rope_delta,
+                         defer_index=True, use_dense_av=self.use_dense_av)
+
+    def _step(self, token, remaining, sampling, rng, worker, *, promoting=False):
+        engine = self.engine
+        if self.mtp_resume is not None and self.speculation is None and engine.active_requests<=1:
+            # Alone again after concurrent requests (or started during them): speculate from here.
+            result = self._resume_speculation(token, remaining, sampling, rng, worker, promoting=promoting)
+            if result is not None:
+                return result
+        if self.mtp_resume is not None and self.mtp_resume.due():
+            with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
+                self.mtp_resume.fold()
         if self.mtp_seed is not None or self.speculation is not None:
             with engine.gpu_turn(), torch.inference_mode(), torch.xpu.stream(engine.stream):
                 suspended = None
                 if engine.active_requests>1:
                     self.mtp_stop = "concurrent"
-                    if self.speculation is not None:
-                        suspended = engine.speculative_decoder().suspend(self.speculation)
+                    suspended = self._suspend_speculation(token)
                 elif remaining+self.mtp_room<engine.mtp_drafts+1:
                     # Only when the request fills the whole context: no slots are left
                     # for the draft rows of another verification step.
@@ -860,19 +1653,32 @@ class TextSession:
         self.graph_setup_s = 0.0
         self.mtp_verified = self.mtp_accepted = 0
         self.mtp_setup_s,self.mtp_stop = 0.0,None
-        retained = (self.run is not None and bool(self.cached) and self.visual_id is None
+        # An anonymous conversation (prefix reuse) resumes from a checkpoint or starts afresh, never as a
+        # continued session.
+        reuse = self.checkpoints is not None
+        retained = (not reuse and self.run is not None and bool(self.cached) and self.visual_id is None
                     and ids[:len(self.cached)] == self.cached)
         self.spare_uniforms = deque()
-        self.mtp_resume = self.pending_residual = None
-        mtp = (engine.mtp_kernel is not None and not retained
-               and engine.active_requests<=1 and controls is None)
+        self.mtp_resume = self.pending_residual = self.mtp_capture = None
+        self.mtp_resumes = 0
+        # A request MTP could serve speculates from the start when it is alone; otherwise it keeps the draft state
+        # to speculate once it decodes alone (the output is the same either way).
+        eligible = engine.mtp_kernel is not None and not retained and controls is None
+        mtp = eligible and engine.active_requests<=1
         # With MTP the last verification step may write its draft rows past the
         # generation limit (they are dropped at the end): keep room for them. The
         # slot count does not change the output (attention depends only on the
         # causal length).
         need = len(ids)+limit-1+(engine.mtp_drafts if mtp else 0)
         slots = min(engine.capacity, ((need+63)//64)*64)
-        self.mtp_room = slots-(len(ids)+limit-1)
+        self.request_end = len(ids)+limit-1
+        self.mtp_room = slots-self.request_end
+        if reuse:
+            try:
+                self._plan_reuse(ids, slots, visual, mtp, capture=eligible and not mtp)
+            except BaseException:
+                self.invalidate()
+                raise
         stop_reason = "length"
         started = perf_counter()
         prefill_batch_size = 1
@@ -882,9 +1688,11 @@ class TextSession:
                 from qwen4_batch_prefill import supports_prefill
                 if not retained and not mtp and supports_prefill(engine,len(ids)):
                     prepared,prefill_batch_size = engine.batch_worker.prefill(ids)
-            with engine.gpu_turn(),torch.inference_mode(),torch.xpu.stream(engine.stream):
+            memory = engine.reserve_memory(self._memory_need(ids,slots,visual,mtp,capture=eligible and not mtp))
+            with memory,engine.gpu_turn(),torch.inference_mode(),torch.xpu.stream(engine.stream):
                 mtp = mtp and engine.active_requests<=1
-                reused = self._start(ids,slots,sampling,visual,mtp=mtp,prepared=prepared)
+                reused = self._start(ids,slots,sampling,visual,mtp=mtp,capture=eligible and not mtp,
+                                     prepared=prepared)
                 if not sampling.greedy:
                     self.uniform.fill_(min(rng.random(),1-2**-24))
                 if controls is not None:
@@ -905,6 +1713,11 @@ class TextSession:
             if ready is not None:
                 ready.synchronize()
                 token = int(host_token[0])
+            if self.mtp_capture is not None:
+                seed, rows, following = self.mtp_capture
+                self.mtp_capture = None
+                self.mtp_resume = engine.speculative_decoder().waiting(self.target_slots, seed, rows,
+                                                                     following + [token])
         except BaseException:
             self.invalidate()
             raise
@@ -963,8 +1776,9 @@ class TextSession:
                 consumed = len(ids)+len(tokens)-(stop_reason != "eos")
                 with engine.gpu_turn(),torch.inference_mode(),torch.xpu.stream(engine.stream):
                     self._finish_speculation(length=consumed)
-            self.mtp_seed = None
-            if (mtp and self.mtp_verified and slots>engine.dense_budget
+            self.mtp_seed = self.mtp_capture = None
+            self._drop_waiting()
+            if (not self.managed and mtp and self.mtp_verified and slots>engine.dense_budget
                     and torch.xpu.memory_reserved(engine.device)>MTP_LONG_RESERVED_BYTES):
                 # Drop freed prefill allocations after a long request instead
                 # of keeping them alongside the warmed verification graphs.
@@ -974,7 +1788,7 @@ class TextSession:
                     stop_reason=stop_reason,prefill_s=prefill_s,decode_s=perf_counter()-decode_started,
                     graph_setup_s=self.graph_setup_s,batched_steps=self.batched_steps,
                     prefill_batch_size=prefill_batch_size,
-                    mtp_verified=self.mtp_verified,mtp_accepted=self.mtp_accepted,
+                    mtp_verified=self.mtp_verified,mtp_accepted=self.mtp_accepted,mtp_resumes=self.mtp_resumes,
                     mtp_setup_s=self.mtp_setup_s,mtp_stop=self.mtp_stop,
                     logprobs=self.token_logprobs[:len(tokens)] if controls is not None and controls.logprobs else None)
 

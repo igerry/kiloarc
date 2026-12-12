@@ -155,8 +155,7 @@ def sparse_projection(block, query, gate, keys, values, indices):
 def sparse_decode_values(ops, block, q, gate, keys, values, query, pools, pos, slots):
     indexer = block.indexer
     ratio, budget = indexer.compress_ratio, indexer.token_budget
-    native = getattr(ops,"native_qsa",None) is not None
-    if (native and getattr(ops,"live_index",None) is not None
+    if (getattr(ops,"live_index",None) is not None
             and ops.live_gather is not None and slots > budget and ratio == 4 and budget == 2048
             and query.shape == (1,1,4,128) and query.dtype == pools.dtype == torch.bfloat16):
         return ops.sparse_attention(q,keys,values,gate,pos,query,pools,slots,block.scaling)
@@ -168,12 +167,10 @@ def sparse_decode_values(ops, block, q, gate, keys, values, query, pools, pos, s
         selected_keys,selected_values = (tensor.index_select(2,index) for tensor in (keys,values))
         last = (indices>=0).sum().reshape(1)-1
         return ops.invariant_attention(q,selected_keys,selected_values,gate,last,indices.size(-1),block.scaling)
-    if native and indices.size(-1)>128:
-        index = indices.reshape(-1).clamp_min(0)
-        selected_keys,selected_values = (tensor.index_select(2,index) for tensor in (keys,values))
-        last = (indices>=0).sum().reshape(1)-1
-        return ops.native_attention(q,selected_keys,selected_values,gate,last,indices.size(-1),block.scaling)
-    return sparse_values(q,gate,keys,values,indices,block.scaling)
+    index = indices.reshape(-1).clamp_min(0)
+    selected_keys,selected_values = (tensor.index_select(2,index) for tensor in (keys,values))
+    last = (indices>=0).sum().reshape(1)-1
+    return ops.native_attention(q,selected_keys,selected_values,gate,last,indices.size(-1),block.scaling)
 
 
 class SparseCachedAttention(CachedAttention):

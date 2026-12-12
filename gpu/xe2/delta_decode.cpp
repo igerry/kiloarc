@@ -9,13 +9,20 @@
 
 // Rows: Tokens consecutive positions of one request. The state after token t
 // goes to snapshots[t]; the first token starts from snapshots[*start].
-template<class T, unsigned Tokens = 1, bool Independent = false, bool Rows = false>
+// Lazy (with Rows): the state lives in one buffer (state == next) that holds the
+// state before the previous step's rows. The *pending accepted rows of that step
+// (pending_qkv) are applied first and their result written back in place; then
+// the Tokens rows of this step are computed without writing any state. Each row
+// keeps the arithmetic of the snapshot kernel. With qkv null only the pending
+// rows are applied (a flush).
+template<class T, unsigned Tokens = 1, bool Independent = false, bool Rows = false, bool Lazy = false>
 static void submit(sycl::queue &q, const T *qkv, const T *alpha, const T *beta,
                    const T *a_log, const T *dt_bias, const float *state,
                    float *next, T *out, const uint8_t *accepted=nullptr, float *first=nullptr,
                    size_t requests=1, std::array<float *,4> request_states={},
-                   const int64_t *start=nullptr, std::array<float *,4> snapshots={}) {
-    static_assert(Tokens >= 1 && Tokens <= 4 && (Tokens <= 2 || Rows));
+                   const int64_t *start=nullptr, std::array<float *,4> snapshots={},
+                   const T *pending_qkv=nullptr, const int64_t *pending=nullptr) {
+    static_assert(Tokens >= 1 && Tokens <= 4 && (Tokens <= 2 || Rows) && (!Lazy || Rows));
     constexpr size_t keys = 16, heads = 32, dim = 128, tile = 16;
     q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float, 1> qs(dim, h), ks(dim, h), sums(dim, h), delta(tile, h);
@@ -29,18 +36,35 @@ static void submit(sycl::queue &q, const T *qkv, const T *alpha, const T *beta,
                 const size_t lane = id % tile, chunk = id / tile;
                 const size_t col = (group % (dim / tile)) * tile + lane;
                 const float *initial = Independent ? request_states[request] : state;
-                if constexpr (Rows) initial = snapshots[*start];
+                if constexpr (Lazy) initial = state;
+                else if constexpr (Rows) initial = snapshots[*start];
                 else if constexpr (Tokens == 2) initial = *accepted ? state : first;
+                unsigned held = 0, count = Tokens;
+                if constexpr (Lazy) {
+                    held = unsigned(*pending);
+                    count = held + (qkv ? Tokens : 0);
+                }
                 float values[16];
-                for (unsigned token = 0; token < Tokens; ++token) {
+                for (unsigned token = 0; token < count; ++token) {
                     const T *qkv_row = qkv, *alpha_row = alpha, *beta_row = beta;
                     float *next_row = next;
+                    unsigned position = token;
+                    bool keep = true, emit = true;
                     if constexpr (Tokens > 1 || Independent) {
                         // The fused projection writes [QKV, Z, alpha, beta] per token.
-                        qkv_row = qkv + (request+token)*12352;
+                        const T *source = qkv;
+                        if constexpr (Lazy) {
+                            const bool old = token < held;
+                            position = old ? token : token - held;
+                            source = old ? pending_qkv : qkv;
+                            keep = old && token + 1 == held;
+                            emit = !old;
+                        }
+                        qkv_row = source + (request+position)*12352;
                         alpha_row = qkv_row + 12288;
                         beta_row = qkv_row + 12320;
-                        if constexpr (Rows) next_row = snapshots[token];
+                        if constexpr (Lazy) next_row = next;
+                        else if constexpr (Rows) next_row = snapshots[token];
                         else next_row = Independent ? request_states[request] : token == 0 ? first : next;
                     }
                     const float raw_q = float(qkv_row[parent * dim + id]);
@@ -75,7 +99,7 @@ static void submit(sycl::queue &q, const T *qkv, const T *alpha, const T *beta,
                     for (size_t i = 0; i < 16; ++i) {
                         const size_t row = chunk * 16 + i;
                         const float updated = sycl::fma(ks[row], delta[lane], values[i]);
-                        next_row[(head * dim + row) * dim + col] = updated;
+                        if (keep) next_row[(head * dim + row) * dim + col] = updated;
                         if constexpr (Tokens > 1) values[i] = updated;
                         attention = sycl::fma(updated, qs[row], attention);
                     }
@@ -84,7 +108,7 @@ static void submit(sycl::queue &q, const T *qkv, const T *alpha, const T *beta,
                     if (chunk == 0) {
                         float total = 0;
                         for (size_t j = 0; j < 8; ++j) total += sums[j * tile + lane];
-                        out[((request+token)*heads+head)*dim+col] = T(total);
+                        if (emit) out[((request+position)*heads+head)*dim+col] = T(total);
                     }
                     if constexpr (Tokens > 1) it.barrier(sycl::access::fence_space::local_space);
                 }
@@ -147,6 +171,42 @@ extern "C" int qwen4_delta_step_rows(sycl::queue *q, const bf16 *packed,
                                                     nullptr,nullptr,1,{},start,states);
         else submit<bf16,4,false,true>(*q,packed,nullptr,nullptr,a_log,dt_bias,nullptr,nullptr,out,
                                        nullptr,nullptr,1,{},start,states);
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(err,n,"%s",ex.what());
+        return 1;
+    }
+}
+
+// Lazy verification (see submit): state holds the state before the previous step;
+// pending_qkv its projected rows and *pending how many of them were accepted.
+extern "C" int qwen4_delta_step_rows_lazy(sycl::queue *q, const bf16 *packed, const bf16 *pending_qkv,
+        const bf16 *a_log, const bf16 *dt_bias, const int64_t *pending, float *state,
+        bf16 *out, size_t rows, char *err, size_t n) {
+    try {
+        if (rows<2 || rows>4 || !q->has_property<sycl::property::queue::in_order>())
+            throw std::invalid_argument("DeltaNet verification needs two to four positions and an ordered queue");
+        if (rows==2) submit<bf16,2,false,true,true>(*q,packed,nullptr,nullptr,a_log,dt_bias,state,state,out,
+                                                    nullptr,nullptr,1,{},nullptr,{},pending_qkv,pending);
+        else if (rows==3) submit<bf16,3,false,true,true>(*q,packed,nullptr,nullptr,a_log,dt_bias,state,state,out,
+                                                         nullptr,nullptr,1,{},nullptr,{},pending_qkv,pending);
+        else submit<bf16,4,false,true,true>(*q,packed,nullptr,nullptr,a_log,dt_bias,state,state,out,
+                                            nullptr,nullptr,1,{},nullptr,{},pending_qkv,pending);
+        return 0;
+    } catch (const std::exception &ex) {
+        std::snprintf(err,n,"%s",ex.what());
+        return 1;
+    }
+}
+
+// Apply the first *count rows of pending_qkv to state in place (a flush of the lazy state).
+extern "C" int qwen4_delta_flush_rows(sycl::queue *q, const bf16 *pending_qkv, const bf16 *a_log,
+        const bf16 *dt_bias, const int64_t *count, float *state, char *err, size_t n) {
+    try {
+        if (!q->has_property<sycl::property::queue::in_order>())
+            throw std::invalid_argument("DeltaNet requires an ordered queue");
+        submit<bf16,4,false,true,true>(*q,nullptr,nullptr,nullptr,a_log,dt_bias,state,state,nullptr,
+                                       nullptr,nullptr,1,{},nullptr,{},pending_qkv,count);
         return 0;
     } catch (const std::exception &ex) {
         std::snprintf(err,n,"%s",ex.what());

@@ -312,6 +312,11 @@ class TokenText:
         return self.bytes(token).decode("utf-8", errors="replace")
 
 
+# Tokens whose text can still change with the next token: a character split over tokens spans a few of them.
+SETTLE_TOKENS = 32
+SETTLE_TRIES = 8
+
+
 class AssistantParser:
     """Split generated IDs into reasoning, content and tool calls as they arrive."""
     def __init__(self, tokenizer, *, thinking, tools, stops=(), prefix=()):
@@ -322,8 +327,12 @@ class AssistantParser:
         self.state = "reasoning" if thinking else "content"
         self.tools = tools
         self.stops = tuple(stops)
+        # A stop string may begin up to this many characters before the text decoded at a step.
+        self.reach = max((len(stop) for stop in self.stops), default=1) - 1
         self.segment, self.emitted = [], ""
-        self.reasoning, self.content, self.calls = "", "", []
+        self.settled, self.before = 0, ""
+        self.parts = {"reasoning": [], "content": []}
+        self.calls = []
         self.reasoning_tokens = 0
         self.stopped = False
         self.tool_ids = []
@@ -333,17 +342,61 @@ class AssistantParser:
     def _decode(self, ids, special=False):
         return self.tokenizer.decode(ids, skip_special_tokens=not special, clean_up_tokenization_spaces=False)
 
+    @property
+    def reasoning(self):
+        return self._joined("reasoning")
+
+    @property
+    def content(self):
+        return self._joined("content")
+
+    def _joined(self, kind):
+        parts = self.parts[kind]
+        if len(parts) > 1:
+            parts[:] = ["".join(parts)]
+        return parts[0] if parts else ""
+
+    def _settle(self):
+        """Fix the text of all but the last SETTLE_TOKENS tokens of the segment, so that a step decodes a bounded
+        number of tokens however long the segment grows. Only text that was already emitted is fixed, and only at
+        a point where decoding the two sides separately gives the same text."""
+        tail = self.segment[self.settled:]
+        if len(tail) < 2 * SETTLE_TOKENS or len(tail) % SETTLE_TOKENS:
+            return
+        whole = self._decode(tail)
+        # A character split over tokens ends within a few tokens: try the points just before as well.
+        for count in range(len(tail) - SETTLE_TOKENS, len(tail) - SETTLE_TOKENS - SETTLE_TRIES, -1):
+            head = self._decode(tail[:count])
+            if (not head.endswith("�") and self.emitted.startswith(head)
+                    and head + self._decode(tail[count:]) == whole):
+                self.settled += count
+                self.emitted = self.emitted[len(head):]
+                if self.reach:
+                    self.before = (self.before + head)[-self.reach:]
+                return
+
     def _delta(self, final=False):
-        text = self._decode(self.segment)
-        if self.state == "content" and self.stops:
-            cut = min((p for s in self.stops if (p := text.find(s)) >= 0), default=-1)
+        if not final:
+            self._settle()
+        # ``text`` is what follows the settled tokens; ``before`` is the end of their text.
+        text = self._decode(self.segment[self.settled:])
+        stops = self.stops if self.state == "content" else ()
+        if stops:
+            whole = self.before + text
+            cut = min((p for s in stops if (p := whole.find(s)) >= 0), default=-1)
             if cut >= 0:
-                text, self.stopped, final = text[:cut], True, True
+                self.stopped, final = True, True
+                if cut < len(self.before):
+                    return ""
+                text = text[:cut - len(self.before)]
         if not final:
             text = text.rstrip("�")
-            if self.state == "content" and self.stops:
-                keep = max((n for s in self.stops for n in range(1, min(len(s), len(text)+1))
-                            if text.endswith(s[:n])), default=0)
+            if stops:
+                whole = self.before + text
+                keep = max((n for s in stops for n in range(1, min(len(s), len(whole)+1))
+                            if whole.endswith(s[:n])), default=0)
+                if keep > len(text):
+                    return ""
                 if keep:
                     text = text[:-keep]
         if not text.startswith(self.emitted):
@@ -358,13 +411,11 @@ class AssistantParser:
             events.append((self.state, part))
             self._store(self.state, part)
         self.segment, self.emitted = [], ""
+        self.settled, self.before = 0, ""
         return events
 
     def _store(self, kind, text):
-        if kind == "reasoning":
-            self.reasoning += text
-        else:
-            self.content += text
+        self.parts[kind].append(text)
 
     def feed(self, token):
         if self.stopped:
@@ -381,7 +432,7 @@ class AssistantParser:
                 events = self._close_segment()
                 self.state, self.tool_ids = "tool", []
                 return events
-            if token == self.think_open and not self.segment and not self.content:
+            if token == self.think_open and not self.segment and not self.parts["content"]:
                 return []
             self.segment.append(token)
         elif self.state == "tool":
@@ -404,7 +455,7 @@ class AssistantParser:
         raw = TOOL_OPEN + self._decode(self.tool_ids, special=True) + TOOL_CLOSE
         match = TOOL_CALL.fullmatch(raw)
         if match is None:
-            self.content += raw
+            self._store("content", raw)
             return [("content", raw)]
         arguments = {}
         for parameter in PARAMETER.finditer(match.group("body")):
@@ -422,7 +473,7 @@ class AssistantParser:
             return self._close_segment()
         if self.state == "tool":
             raw = TOOL_OPEN + self._decode(self.tool_ids, special=True)
-            self.content += raw
+            self._store("content", raw)
             return [("content", raw)]
         return []
 

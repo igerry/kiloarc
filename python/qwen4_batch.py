@@ -250,6 +250,28 @@ class BatchWorker:
                 self.decoders.remove(session)
                 self._regroup()
 
+    @contextmanager
+    def paused(self, session):
+        """Take a decoding ``session`` out of the rosters for the block, while it waits for GPU memory."""
+        with self.condition:
+            self.decoders.remove(session)
+            self._regroup()
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.decoders.append(session)
+                self._regroup()
+
+    def release_idle(self):
+        """Drop captured batches with a member that no longer decodes here: a batch keeps its members' buffers."""
+        with self.engine.gpu_turn():
+            with self.condition:
+                live = {id(session.run) for session in self.decoders}
+            for key in tuple(self.graphs):
+                if any(member not in live for member, _ in key):
+                    del self.graphs[key]
+
     def _regroup(self):
         # Fours in the order the sessions started decoding: fuller rosters cost less per row
         # (4+1 rows take less time than 3+2), and requests prefilled together decode together.
@@ -337,8 +359,16 @@ class BatchWorker:
     def _execute_prefill(self, tasks):
         inputs,results = zip(*tasks,strict=True)
         with self.engine.gpu_turn(),torch.inference_mode(),torch.xpu.stream(self.engine.stream):
+            # With MTP each prompt's multi-stream rows are kept (observed, not recomputed): the request builds its
+            # draft state from them to speculate once it decodes alone.
+            rows = self.engine.mtp_kernel is not None
             try:
-                states = batch_prefill(self.engine,inputs) if len(inputs)>1 else [self.engine.prefill(inputs[0])]
+                if len(inputs)>1:
+                    states = batch_prefill(self.engine,inputs,residuals=rows)
+                else:
+                    seen = []
+                    hook = (lambda _module, args: seen.append(args[0])) if rows else None
+                    states = [(*self.engine.prefill(inputs[0],mixer_hook=hook),seen[-1] if seen else None)]
             except Exception as error:
                 for result in results:
                     result.set_exception(error)
@@ -366,9 +396,11 @@ class BatchWorker:
         self.graphs.move_to_end(key)
         graph = self.graphs[key]
         winners = graph.replay([s.cached for s in sessions], tokens)
+        # Members that will speculate once they decode alone keep each row's multi-stream state (one copy).
+        residual = graph.residual.clone() if any(s.mtp_resume is not None for s in sessions) else None
         for row,(session,token) in enumerate(zip(sessions,tokens,strict=True)):
             if session.mtp_resume is not None:
-                session.mtp_resume.record(graph.residual[:,row:row+1],winners[row])
+                session.mtp_resume.add(residual[:,row:row+1],[winners[row]])
             session.cached.append(token)
             session.last_hidden = graph.hidden[:,row]
             session.batched_steps += 1

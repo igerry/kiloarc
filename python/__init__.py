@@ -4,4 +4,4 @@ The installed package provides the ``kiloarc`` and ``kiloarc-check`` commands
 (see ``cli.py``). The engine modules import each other by their own names, as
 they do when run from a source tree.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"

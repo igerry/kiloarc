@@ -1,4 +1,4 @@
-"""More concurrent requests than --max-num-seqs (default 8): every one completes; none is refused."""
+"""More concurrent requests than --max-num-seqs (default 4): every one completes; none is refused."""
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest

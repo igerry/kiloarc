@@ -2,7 +2,6 @@
 from collections import OrderedDict, deque
 import ctypes as c
 import sys
-from types import SimpleNamespace
 import weakref
 
 import torch
@@ -10,6 +9,69 @@ import torch
 from qwen4_chunk_prefill import ChunkPrefill
 from qwen4_draft import DraftGraph, DraftPredictor
 from qwen4_mtp_graph import make_speed_pair
+
+
+# Temporaries of building the verification and draft graphs when a request speculates again (graph capture, the
+# allocator's slack); counted with them by the memory gate. Measured on the B70: the peak stays within 70 MiB of
+# what the graphs keep.
+MTP_RESUME_SLACK_BYTES = 128 * 2**20
+
+
+def _draft_layout(predictor):
+    """Key-value heads, head width and dtype of the MTP layer's attention cache, from the checkpoint's
+    configuration (the activation dtype, in which the layer writes its keys and values)."""
+    config = predictor.config
+    width = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None) or torch.bfloat16
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype)
+    return config.num_key_value_heads, width, dtype
+
+
+def draft_kv(predictor, positions):
+    """Empty draft K/V storage (keys, values) for ``positions`` positions in the MTP layer's layout."""
+    heads, width, dtype = _draft_layout(predictor)
+    keys = torch.empty((1, heads, positions, width), device=predictor.device, dtype=dtype)
+    return keys, torch.empty_like(keys)
+
+
+def draft_kv_bytes(predictor, positions):
+    """Device bytes of draft K/V for ``positions`` positions (see draft_kv)."""
+    heads, width, dtype = _draft_layout(predictor)
+    return 2 * heads * width * dtype.itemsize * positions
+
+
+class Extended:
+    """A committed history followed by a step's new IDs, without copying the history: a
+    verification step reads only its length and the last few IDs."""
+    __slots__ = ("base", "extra")
+
+    def __init__(self, base, extra):
+        self.base, self.extra = base, extra
+
+    def __len__(self):
+        return len(self.base) + len(self.extra)
+
+    def __getitem__(self, index):
+        size, split = len(self), len(self.base)
+        if isinstance(index, slice):
+            start, stop, step = index.indices(size)
+            if step != 1:
+                raise ValueError("history views take contiguous slices")
+            if stop <= start:
+                return []
+            if start >= split:
+                return self.extra[start - split:stop - split]
+            return self.base[start:min(stop, split)] + self.extra[:max(0, stop - split)]
+        if index < 0:
+            index += size
+        if not 0 <= index < size:
+            raise IndexError("history index out of range")
+        return self.base[index] if index < split else self.extra[index - split]
+
+    def __iter__(self):
+        yield from self.base
+        yield from self.extra
 
 
 class SpeculativeDecoder:
@@ -72,11 +134,10 @@ class SpeculativeDecoder:
         cap = min(engine.capacity, engine.dense_budget, 2048)
         sizes = sorted(set(range(64, cap+1, 64)) | {cap}, reverse=True)
         target_pool, draft_pool = torch.xpu.graph_pool_handle(), torch.xpu.graph_pool_handle()
+        # Fused rounds read the draft embeddings from a pinned host copy of the table (1 GB). Only the
+        # single-row verification graph uses them: create the copy when the first such round is built.
+        fused = self.engine.screen_head is not None and getattr(self.engine.screen_head,"refine_pair",None)
         round_pool = None
-        if self.engine.screen_head is not None and getattr(self.engine.screen_head,"refine_pair",None):
-            self.mapped_embeddings = MappedDraftEmbeddings.create(self.predictor)
-            if self.mapped_embeddings is not None:
-                round_pool = torch.xpu.graph_pool_handle()
         target_workspace = draft_workspace = rows_workspace = None
         rows_pool = torch.xpu.graph_pool_handle() if self.draft_count>1 else None
         for capacity in sizes:
@@ -96,6 +157,11 @@ class SpeculativeDecoder:
             if target_workspace is None:
                 target_workspace, draft_workspace = target.cache, draft
             self.warm_targets[capacity], self.warm_drafts[capacity] = target, draft
+            if fused and rows is None and round_pool is None:
+                self.mapped_embeddings = MappedDraftEmbeddings.create(self.predictor)
+                fused = self.mapped_embeddings is not None
+                if fused:
+                    round_pool = torch.xpu.graph_pool_handle()
             if round_pool is not None and rows is None:
                 target.reset(seed,history,wait=False)
                 self.warm_rounds[capacity] = SpeculativeRound(
@@ -110,8 +176,9 @@ class SpeculativeDecoder:
                             first=self.engine.dense_budget, chunk=self.engine.sparse_chunk)
 
     def request(self, run, cache, history, residual, first, *, prefilled=None, sampling=None, rng=None,
-                small_sampler=None, rope_delta=0, owner=None):
-        """The speculative state of one request, or None when MTP cannot serve it."""
+                small_sampler=None, rope_delta=0, owner=None, draft=None):
+        """The speculative state of one request, or None when MTP cannot serve it. ``draft``: the request's own
+        draft graph, kept while it decoded without MTP (``prefilled`` then holds its state)."""
         capacity = run.positions.numel()
         sampled = sampling is not None and not sampling.greedy
         rows = None
@@ -123,10 +190,10 @@ class SpeculativeDecoder:
                 rows.set_rope_delta(rope_delta)
         if rows is not None:
             return self._draft_request(rows, capacity, history, residual, first, prefilled,
-                                       lambda target, draft, hidden, **kw: ChainRequest(
-                                           target, draft, history, hidden, first, self.draft_count,
+                                       lambda target, graph, hidden, **kw: ChainRequest(
+                                           target, graph, history, hidden, first, self.draft_count,
                                            sampling=sampling if sampled else None, rng=rng,
-                                           small_sampler=small_sampler))
+                                           small_sampler=small_sampler), draft=draft)
         if sampled or rope_delta:
             return None
         target = self.warm_targets.get(capacity)
@@ -142,8 +209,8 @@ class SpeculativeDecoder:
         if capacity in self.graphs:
             self.graphs.move_to_end(capacity)
         return self._draft_request(target, capacity, history, residual, first, prefilled,
-                                   lambda target, draft, hidden, **kw: SpeculativeRequest(
-                                       target, draft, history, hidden, first, **kw))
+                                   lambda target, graph, hidden, **kw: SpeculativeRequest(
+                                       target, graph, history, hidden, first, **kw), draft=draft)
 
     def _decoder_kv(self, run):
         """The decoder's K/V per attention layer and their capacity, when verification can share them."""
@@ -178,15 +245,58 @@ class SpeculativeDecoder:
                 except TypeError:
                     # An owner that cannot be watched keeps the storage for good.
                     refs.append(lambda owner=owner: owner)
-        self.kv_owners = tuple(refs) + tuple(r for r in self.kv_owners if r() is not None)
+        self.kv_owners = tuple(refs) + tuple(r for r in self.kv_owners if _holds(r()))
+
+    def bound_in_use(self):
+        """Whether a session or decoder that uses the bound K/V is alive. A session holds them
+        while it keeps a decoder: an ended request's invalidated session no longer does."""
+        return any(_holds(owner()) for owner in self.kv_owners)
+
+    def claimable(self, slots):
+        """Whether claim_decoder_kv would now hand over K/V of ``slots`` positions."""
+        rows = self.bound_rows
+        return (self.share_decoder_kv and rows is not None and rows.capacity==slots
+                and not self.bound_in_use())
+
+    def bound_kv_bytes(self):
+        """Device bytes of the bound K/V that no request uses (a long request claims or frees them)."""
+        rows = self.bound_rows
+        if rows is None or self.bound_in_use():
+            return 0
+        return sum(tensor.untyped_storage().nbytes()
+                   for tensors in (rows.cache.keys, rows.cache.values) for tensor in tensors.values())
+
+    def release_bound(self):
+        """Drop the bound K/V and their verification graph when no request uses them. Call on the
+        model stream's turn. Returns whether anything was dropped."""
+        if self.bound_rows is None or self.bound_in_use():
+            return False
+        self.bound_rows, self.kv_owners = None, ()
+        return True
+
+    def drop_graphs(self, above=0):
+        """Drop the cached verification and draft graphs of more than ``above`` slots (the warmed
+        graphs stay). Call on the model stream's turn."""
+        for graphs in (self.graphs, self.drafts):
+            for key in [key for key in graphs if key>above]:
+                del graphs[key]
+        for key in [key for key in self.rows_graphs if key[0]>above]:
+            del self.rows_graphs[key]
+
+    def release_idle(self, *, keep_bound=False):
+        """Drop the graphs and K/V above the dense budget kept only for reuse by a later long request;
+        ``keep_bound`` keeps the bound K/V for a request about to claim them."""
+        with self.engine.gpu_turn():
+            if not keep_bound:
+                self.release_bound()
+            self.drop_graphs(self.engine.dense_budget)
 
     def claim_decoder_kv(self, session, slots):
         """The bound graph's K/V for the decoder of a new long request, whose prefill then
         writes the prompt into them: only when no session or decoder that used them is
         alive and the storage has ``slots`` positions. None otherwise."""
         rows = self.bound_rows
-        if (not self.share_decoder_kv or rows is None or rows.capacity!=slots
-                or any(owner() is not None for owner in self.kv_owners)):
+        if not self.share_decoder_kv or rows is None or rows.capacity!=slots or self.bound_in_use():
             return None
         self.kv_owners = ()
         self.hold_decoder_kv(session)
@@ -233,64 +343,50 @@ class SpeculativeDecoder:
         return rows
 
     def suspend(self, request):
-        """Keep what a request needs to speculate again after it decoded with others."""
+        """What a speculating request keeps while it decodes with others (see MtpResume)."""
         draft = request.draft
-        if draft.sparse or draft.rope_base:
-            return None
-        if getattr(request, "proposal", None) is not None:
-            # The fused round has already added the committed rows to the draft.
-            return MtpResume(draft, None, [])
-        return MtpResume(draft, request.hidden, request.following)
-
-    def resume(self, run, history, saved, first, *, spare, sampling=None, rng=None, small_sampler=None,
-               rope_delta=0):
-        """Speculate again from the state of ordinary decoding, or return None."""
-        if not saved.usable or not saved.ids or saved.ids[-1]!=first:
-            return None
-        capacity, length = run.positions.numel(), len(history)
-        sampled = sampling is not None and not sampling.greedy
-        multi = self.draft_count>1 or sampled or rope_delta
-        if multi:
-            count = self.draft_count+1
-            target = self.warm_rows.get(capacity) if length+count<=capacity else None
-            target = target or self._bound(run, capacity, count) or self.rows_graphs.get((capacity, count))
-            if target is None or length+count>capacity:
-                return None
-            target.set_rope_delta(rope_delta)
+        state = MtpResume(self.predictor, draft.capacity, first=self.engine.dense_budget,
+                          chunk=self.engine.sparse_chunk)
+        if draft.sparse:
+            # A long request's draft graph is its own: no other request may take it from the cache meanwhile.
+            if self.drafts.get(draft.capacity) is draft:
+                del self.drafts[draft.capacity]
+            state.hold(draft)
         else:
-            target = self.warm_targets.get(capacity) or self.graphs.get(capacity)
-            if target is None or length+2>capacity:
-                return None
-        draft = self.warm_drafts.get(saved.capacity) or self.drafts.get(saved.capacity)
-        if draft is None or saved.length+len(saved.ids)>draft.capacity:
-            return None
-        target.reset_cache(decoder_state(run, length, target), length, wait=False)
-        draft.set_position_base(0)
-        draft.keys[:, :, :saved.length].copy_(saved.keys)
-        draft.values[:, :, :saved.length].copy_(saved.values)
-        draft.keys[:, :, saved.length:].zero_()
-        draft.values[:, :, saved.length:].zero_()
-        draft.length = saved.length
-        hidden, ids = torch.cat(saved.rows, dim=1), saved.ids
-        # Add the rows decoded without MTP to the draft cache; the last ones stay pending,
-        # as after an ordinary speculative step.
-        keep = len(ids) - ((len(ids)-1) % 4 + 1)
-        for start in range(0, keep, 4):
-            draft.proposal(hidden[:, start:start+4], ids[start:start+4])
-        pending = hidden[:, keep:]
-        if multi:
-            request = ChainRequest(target, draft, history, pending, first, self.draft_count,
-                                   sampling=sampling if sampled else None, rng=rng, small_sampler=small_sampler)
-            request.uniforms = spare
-        else:
-            request = SpeculativeRequest(target, draft, history, pending, first)
-        request.following = list(ids[keep:])
-        return request
+            # Dense draft graphs share one workspace.
+            state.copy(draft)
+        if getattr(request, "proposal", None) is None:
+            # Unless the fused round has already added them, the rows of the last step follow.
+            state.add(request.hidden.clone(), request.following)
+        return state
 
-    def _draft_request(self, target, capacity, history, residual, first, prefilled, make):
+    def waiting(self, capacity, seed, rows, following):
+        """The state of a request that waits to speculate: a draft seed (None: empty) of a draft graph of
+        ``capacity`` positions, and rows after it with the tokens that follow them."""
+        state = MtpResume(self.predictor, capacity, first=self.engine.dense_budget, chunk=self.engine.sparse_chunk,
+                          seed=seed)
+        state.add(rows, following)
+        return state
+
+    def give_back(self, state):
+        """Return a held draft graph to the cache, where ended requests' graphs are dropped as usual."""
+        graph = state.graph
+        state.graph = None
+        if graph is not None and graph.capacity not in self.drafts:
+            if len(self.drafts) >= 2:
+                self.drafts.popitem(last=False)
+            self.drafts[graph.capacity] = graph
+
+    def _draft_request(self, target, capacity, history, residual, first, prefilled, make, draft=None):
         # The draft attends to the whole context, as the target does.
         draft_capacity = capacity
-        draft = self.warm_drafts.get(draft_capacity)
+        if draft is not None and draft.capacity == draft_capacity:
+            if draft_capacity not in self.drafts and len(self.drafts) >= 2:
+                self.drafts.popitem(last=False)
+            self.drafts[draft_capacity] = draft
+            self.drafts.move_to_end(draft_capacity)
+        else:
+            draft = self.warm_drafts.get(draft_capacity)
         if draft is None:
             if draft_capacity not in self.drafts:
                 if len(self.drafts)>=2:
@@ -315,6 +411,11 @@ class SpeculativeDecoder:
                 retained.append(residual[:,:-1],history[1:],cache_only=True,seed_index=False)
         draft.reset(retained)
         return make(target,draft,residual[:,-1:])
+
+
+def _holds(owner):
+    """Whether a K/V owner still uses them: a live decoder, or a session that keeps a decoder."""
+    return owner is not None and getattr(owner, "run", owner) is not None
 
 
 class MappedDraftEmbeddings:
@@ -400,8 +501,7 @@ class DraftPrefill:
     def __init__(self, predictor, ids, capacity, *, sparse, first=2048, chunk=512):
         self.ids, self.sparse = ids, sparse
         self.first, self.chunk = first, chunk
-        keys = torch.empty((1, 2, capacity, 256), device=predictor.device, dtype=torch.bfloat16)
-        self.seed = predictor.session(storage=(keys, torch.empty_like(keys)))
+        self.seed = predictor.session(storage=draft_kv(predictor, capacity))
         self.offset, self.last = 0, None
 
     def _boundary(self, begin):
@@ -452,7 +552,7 @@ class SpeculativeRequest:
         proposal = self.proposal
         if proposal is None:
             proposal = self.draft.proposal(self.hidden,self.following)
-        inputs = self.history+[current,proposal]
+        inputs = Extended(self.history,[current,proposal])
         if self.fused is not None and self.verified>=8 and remaining!=2:
             accepted, next_token, self.proposal = self.fused.step(inputs)
         else:
@@ -508,7 +608,7 @@ class ChainRequest:
             while len(self.uniforms) < self.drafts+1:
                 self.uniforms.append(min(self.rng.random(),1-2**-24))
             uniforms = list(self.uniforms)
-        accepted, next_token = self.target.step(self.history+[current]+proposals, sampling=self.sampling,
+        accepted, next_token = self.target.step(Extended(self.history,[current]+proposals), sampling=self.sampling,
                                                 uniforms=uniforms, small_sampler=self.small_sampler)
         for _ in range(accepted+1 if self.sampling is not None else 0):
             self.uniforms.popleft()
@@ -531,47 +631,114 @@ class ChainRequest:
 
 
 class MtpResume:
-    """A suspended request's draft cache and the rows it decodes without MTP."""
-    LIMIT = 2048
+    """What a request that does not speculate keeps, so that it can speculate once it decodes alone: the draft state
+    of the positions folded so far (``seed``, a draft session; a long request suspended while speculating keeps its
+    own draft graph, ``graph``, which holds the storage) and the multi-stream rows of the positions after them, each
+    with the token that follows its position. The rows are folded into the seed every FOLD rows, so the state grows
+    by the draft K/V of each position (2 KiB with this checkpoint) however long the request decodes with others."""
+    FOLD = 256
 
-    def __init__(self, draft, hidden, following):
-        self.capacity, self.length = draft.capacity, draft.length
-        self.keys = draft.keys[:, :, :self.length].clone()
-        self.values = draft.values[:, :, :self.length].clone()
-        self.rows = [] if hidden is None else [hidden.clone()]
-        self.ids = list(following)
-        self.usable = True
+    def __init__(self, predictor, capacity, *, first, chunk, seed=None):
+        self.predictor, self.capacity = predictor, capacity
+        self.sparse = capacity > predictor.layer.self_attn.indexer.token_budget
+        self.first, self.chunk = first, chunk
+        self.seed, self.graph = seed, None
+        self.rows, self.ids = [], []
+
+    @property
+    def length(self):
+        """Positions covered: the folded ones and the rows after them."""
+        return (0 if self.seed is None else self.seed.length) + len(self.ids)
+
+    def hold(self, graph):
+        """Keep a draft graph and fold into its storage."""
+        self.graph = graph
+        self.seed = self._session(graph.keys, graph.values, graph.length)
+        if graph.sparse:
+            layer = self.seed.cache.layers[0]
+            ratio = self.predictor.layer.self_attn.indexer.compress_ratio
+            layer.compressed_states["indexer"] = graph.pools[:, :graph.length//ratio]
+            layer.compression_tails["indexer"] = graph.tail.clone()
+
+    def copy(self, graph):
+        """Copy a shared dense draft graph's K/V."""
+        self.seed = self._session(graph.keys.clone(), graph.values.clone(), graph.length)
+
+    def _session(self, keys, values, length):
+        session = self.predictor.session(storage=(keys, values))
+        layer = session.cache.layers[0]
+        if not layer.is_initialized:
+            layer.lazy_initialization(keys, values)
+        layer.keys, layer.values = keys[:, :, :length], values[:, :, :length]
+        session.length = length
+        return session
+
+    def add(self, rows, ids):
+        """Rows (1, n, hidden) the caller does not overwrite, and the n tokens that follow their positions."""
+        if rows.size(1) != len(ids):
+            raise ValueError("every draft row needs the token that follows it")
+        self.rows.append(rows)
+        self.ids.extend(int(token) for token in ids)
 
     def record(self, residual, token):
         """The multi-stream state of one decoded position and the token that follows it."""
-        if not self.usable:
-            return
-        if len(self.ids) >= self.LIMIT:
-            self.usable = False
-            self.rows.clear()
-            return
-        self.rows.append(residual.clone())
-        self.ids.append(int(token))
+        self.add(residual.clone(), [token])
 
+    def due(self):
+        return len(self.ids) > self.FOLD
 
-def decoder_state(run, length, target):
-    """The committed state of an ordinary decoder, in the cache layout verification resets from."""
-    layers = []
-    for i, layer in enumerate(run.cache.layers):
-        attention = run.attention.get(i)
-        if attention is None:
-            layers.append(layer)
-            continue
-        state = SimpleNamespace(keys=attention.keys[:, :, :length], values=attention.values[:, :, :length],
-                                compressed_states={}, compression_tails={})
-        if target.cache.track_index:
-            raw, pooled = target.cache.raw[i], target.cache.pooled[i]
-            tail, pools = getattr(attention, "tail", None), getattr(attention, "pools", None)
-            group = target.group_size
-            state.compression_tails["indexer"] = (tail if tail is not None and tail.shape[-1] == raw.shape[-1]
-                                                   else raw.new_zeros((1, group, raw.size(-1))))
-            groups = length // group
-            state.compressed_states["indexer"] = (pools[:, :groups] if pools is not None
-                                                  else pooled.new_zeros((1, groups, pooled.size(-1))))
-        layers.append(state)
-    return SimpleNamespace(layers=layers)
+    def fold(self, keep=1):
+        """Project all rows but the last ``keep`` into the draft cache, in the pieces a draft prefill uses."""
+        count = len(self.ids) - keep
+        if count <= 0:
+            return
+        hidden = torch.cat(self.rows, dim=1) if len(self.rows) > 1 else self.rows[0]
+        seed = self._room(count)
+        offset = 0
+        while offset < count:
+            begin = seed.length
+            stop = begin + count - offset
+            if self.sparse:
+                boundary = self.first if begin < self.first else begin + self.chunk - (begin - self.first) % self.chunk
+                stop = min(stop, boundary)
+            take = stop - begin
+            seed.append(hidden[:, offset:offset+take], self.ids[offset:offset+take], sparse=self.sparse,
+                        cache_only=True, seed_index=self.sparse)
+            offset += take
+        self.rows = [hidden[:, count:].clone()]
+        self.ids = self.ids[count:]
+
+    def _room(self, count):
+        """The seed, with storage for ``count`` more positions."""
+        seed = self.seed
+        if seed is None:
+            self.seed = seed = self._session(*draft_kv(self.predictor, min(self.capacity, max(count, 1024))), 0)
+            return seed
+        keys, values = seed.storage
+        size = keys.size(2)
+        if seed.length + count <= size:
+            return seed
+        if self.graph is not None or seed.length + count > self.capacity:
+            raise RuntimeError("the draft state exceeds the request's capacity")
+        grown = min(self.capacity, max(seed.length + count, 2 * size))
+        new_keys = keys.new_empty((*keys.shape[:2], grown, keys.size(-1)))
+        new_values = torch.empty_like(new_keys)
+        # The cache's views hold the folded positions (without the draft K/V kernel a session appends to its cache
+        # instead of the storage).
+        layer = seed.cache.layers[0]
+        new_keys[:, :, :seed.length].copy_(layer.keys[:, :, :seed.length])
+        new_values[:, :, :seed.length].copy_(layer.values[:, :, :seed.length])
+        seed.storage = new_keys, new_values
+        layer.keys, layer.values = new_keys[:, :, :seed.length], new_values[:, :, :seed.length]
+        return seed
+
+    def growth_bytes(self):
+        """Device bytes folding the pending rows may add to the seed's storage."""
+        if self.graph is not None:
+            return 0
+        if self.seed is None:
+            return draft_kv_bytes(self.predictor, min(self.capacity, max(len(self.ids), 1024)))
+        size = self.seed.storage[0].size(2)
+        if self.seed.length + len(self.ids) <= size:
+            return 0
+        return draft_kv_bytes(self.predictor, min(self.capacity, max(self.seed.length + len(self.ids), 2 * size)))

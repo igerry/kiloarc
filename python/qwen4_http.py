@@ -15,6 +15,11 @@ import torch
 from qwen4_openai import (Api, ApiError, chat_message, chat_messages, chat_tools, field_value, new_id,
                           penalty_fields, reasoning_effort, sampling_fields, stop_field, text_of,
                           tool_choice_mode, unsupported, usage, fetch_image, parse_arguments)
+import qwen4_prefix
+
+# Conversations without a session_id whose long prompt is kept, so that the next request with the same prefix
+# resumes from it (an agent resends its growing conversation with every request).
+ANONYMOUS_CONVERSATIONS = 2
 
 
 @dataclass
@@ -25,16 +30,24 @@ class Entry:
 
 
 class Sessions:
-    def __init__(self, engine, capacity=8):
+    def __init__(self, engine, capacity=8, anonymous=ANONYMOUS_CONVERSATIONS, host_bytes=qwen4_prefix.HOST_BYTES):
         self.engine = engine
         self.capacity = capacity
         self.entries = OrderedDict()
+        # Retained anonymous conversations, least recently used first; an entry in use is not listed.
+        self.conversations = []
+        self.anonymous, self.host_bytes = anonymous, host_bytes
         self.lock = Lock()
+        engine.release_hooks.append(self.release_idle)
+        engine.claim_hooks.append(self.release_bound_holder)
 
     @contextmanager
-    def open(self, name):
+    def open(self, name, prompt=None):
+        """The session of a request: the named one (``session_id``), else, given the ``prompt``, a retained
+        anonymous conversation it can resume or a new one that is retained afterwards, else a one-off session."""
         if name is None:
-            yield self.engine.session()
+            with self._anonymous(prompt) as session:
+                yield session
             return
         evicted = None
         with self.lock:
@@ -47,16 +60,152 @@ class Sessions:
                                        type="server_error")
                     evicted = self.entries.pop(unused)
                 entry = self.entries[name] = Entry(self.engine.session(), Lock())
+                entry.session.managed = True
             self.entries.move_to_end(name)
             entry.users += 1
         try:
             if evicted is not None:
                 self.discard(evicted)
             with entry.lock:
-                yield entry.session
+                try:
+                    yield entry.session
+                finally:
+                    self.engine.finish_request(entry.session, keep=True)
         finally:
             with self.lock:
                 entry.users -= 1
+            self.engine.memory_released()
+
+    @contextmanager
+    def _anonymous(self, prompt):
+        engine = self.engine
+        if prompt is None or not engine.prefix_reuse:
+            session = engine.session()
+            session.managed = True
+            try:
+                yield session
+            finally:
+                # Free its buffers now rather than whenever the session object is collected.
+                engine.finish_request(session)
+                engine.memory_released()
+            return
+        with self.lock:
+            # The idle conversation with the longest reusable prefix, the most recent on a tie. One in use is
+            # not waited for: the request then starts a conversation of its own.
+            entry, best = None, 0
+            for item in reversed(self.conversations):
+                length = item.session.reuse_length(prompt.ids, prompt.visual)
+                if length > best:
+                    entry, best = item, length
+            if entry is None:
+                entry = Entry(engine.session(), Lock())
+                entry.session.managed = True
+                entry.session.enable_prefix_reuse()
+            else:
+                self.conversations.remove(entry)
+            entry.users += 1
+        session = entry.session
+        try:
+            yield session
+        finally:
+            checkpoints = session.checkpoints
+            keep = session.run is not None and checkpoints is not None and bool(checkpoints.states)
+            evicted = []
+            try:
+                engine.finish_request(session, keep=keep)
+                if keep:
+                    # The next request replaces its decode graphs: batches need not hold its decoder.
+                    self.discard(entry)
+            finally:
+                if checkpoints is not None:
+                    checkpoints.release_spare()
+                    # Copies of the last checkpoints still in the staging buffers reach host memory now, after the
+                    # reply, rather than at the start of the next request.
+                    qwen4_prefix.STAGING.settle()
+                with self.lock:
+                    entry.users -= 1
+                    if keep:
+                        self.conversations.append(entry)
+                        evicted = self._trim()
+                for item in evicted:
+                    self.discard(item)
+                    item.session.invalidate()
+                engine.memory_released()
+
+    def _trim(self):
+        """Hold the lock. Keep at most ``anonymous`` conversations and their checkpoints within ``host_bytes``.
+        Returns the conversations to discard."""
+        evicted = []
+        live = []
+        for item in self.conversations:
+            (live if item.session.run is not None and item.session.checkpoints.states else evicted).append(item)
+        while len(live) > self.anonymous:
+            evicted.append(live.pop(0))
+        total = sum(item.session.checkpoints.host_bytes() for item in live)
+        while total > self.host_bytes and live:
+            # The least recently used conversation gives way first: its older checkpoints, then all of it; the
+            # last one left keeps its newest checkpoints longest.
+            checkpoints = live[0].session.checkpoints
+            position = qwen4_prefix.thinning_choice(checkpoints.states)
+            if position is None and len(live) > 1:
+                total -= checkpoints.host_bytes()
+                evicted.append(live.pop(0))
+                continue
+            if position is None:
+                position = qwen4_prefix.thinning_choice(checkpoints.states, keep=1)
+                if position is None:
+                    break
+            before = checkpoints.host_bytes()
+            checkpoints.drop(position)
+            total -= before - checkpoints.host_bytes()
+        self.conversations = live
+        return evicted
+
+    def release_bound_holder(self):
+        """Drop the idle anonymous conversations whose decoder uses the K/V bound to the MTP verification graph, for
+        a new long MTP request about to take them over: without prefix reuse the previous request's decoder would
+        have given them back when it ended. Their checkpoints go too (they need the decoder's K/V)."""
+        speculative = self.engine.mtp_decoder
+        rows = None if speculative is None else speculative.bound_rows
+        if rows is None:
+            return
+        bound = {keys.data_ptr() for keys in rows.cache.keys.values()}
+
+        def holds(item):
+            run = item.session.run
+            return run is not None and any(attention.keys.data_ptr() in bound
+                                           for attention in getattr(run, "attention", {}).values())
+
+        with self.lock:
+            dropped = [item for item in self.conversations if holds(item)]
+            self.conversations = [item for item in self.conversations if item not in dropped]
+        for item in dropped:
+            self.discard(item)
+            item.session.invalidate()
+
+    def release_idle(self):
+        """Free the decoders of retained sessions not in use that hold K/V for the whole --context (anonymous
+        conversations first); their next request prefills again. Called when a new long request does not fit in
+        GPU memory."""
+        with self.lock:
+            dropped, self.conversations = self.conversations, []
+        for item in dropped:
+            self.discard(item)
+            item.session.invalidate()
+        budget = self.engine.dense_budget
+        held = []
+        with self.lock:
+            for entry in self.entries.values():
+                run = entry.session.run
+                if (not entry.users and run is not None and run.slot_positions.numel() > budget
+                        and entry.lock.acquire(blocking=False)):
+                    held.append(entry)
+        for entry in held:
+            try:
+                self.discard(entry)
+                entry.session.invalidate()
+            finally:
+                entry.lock.release()
 
     def close(self, name):
         with self.lock:
@@ -78,7 +227,7 @@ class CompletionServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, engine, *, batch_decode=False, model_name, api_key=None, effort="off",
-                 defaults=None, max_tokens=None, max_num_seqs=8):
+                 defaults=None, max_tokens=None, max_num_seqs=4):
         self.engine = engine
         self.sessions = Sessions(engine, max_num_seqs)
         self.admission = BoundedSemaphore(max_num_seqs)
@@ -364,7 +513,10 @@ class CompletionHandler(BaseHTTPRequestHandler):
                                     tool=api.tool_matcher(tools, mode, forced))
             name = session_id if index == 0 else None
             track = self.server.batch_worker.request() if self.server.batch_worker is not None else nullcontext()
-            with self.server.sessions.open(name) as session, engine.request(), track:
+            # Only the first choice resumes or keeps an anonymous conversation. The request counts as running until
+            # its session is released or retained: a request waiting for memory then sees the retained decoder
+            # and can have it released, instead of starting beside it.
+            with engine.request(), self.server.sessions.open(name, prompt if index == 0 else None) as session, track:
                 result = api.generate(session, prompt, limit, choice_sampling, controls=controls, stops=stops,
                                       parse_tools=mode != "none", on_event=on_event)
             if not parallel and len(result.parser.calls) > 1:
@@ -467,7 +619,7 @@ class CompletionHandler(BaseHTTPRequestHandler):
                 raise ApiError("prompt must not be empty", param="prompt")
             jobs.append((p, ids, api.limit(requested, ids, "max_tokens")))
         out = Stream(self) if stream else None
-        choices, prompt_total, completion, stats = [], 0, 0, []
+        choices, prompt_total, completion, cached, stats = [], 0, 0, 0, []
         for p, ids, limit in jobs:
             prompt_total += len(ids)
             prefix_text = p if isinstance(p, str) else engine.tokenizer.decode(ids)
@@ -488,10 +640,12 @@ class CompletionHandler(BaseHTTPRequestHandler):
                     out.send(dict(base, choices=[{"text": prefix_text, "index": index, "logprobs": None,
                                                   "finish_reason": None}]))
                 track = self.server.batch_worker.request() if self.server.batch_worker is not None else nullcontext()
-                with self.server.sessions.open(None) as session, engine.request(), track:
-                    result = api.generate(session, Prompt(ids), limit, choice_sampling, controls=controls,
+                prompt = Prompt(ids)
+                with engine.request(), self.server.sessions.open(None, prompt if k == 0 else None) as session, track:
+                    result = api.generate(session, prompt, limit, choice_sampling, controls=controls,
                                           stops=stops, parse_tools=False, on_event=emit if stream else None)
                 completion += len(result.tokens)
+                cached += result.record["reused_tokens"]
                 stats.append(engine_stats(result.record))
                 if stream:
                     out.send(dict(base, choices=[{"text": "", "index": index, "logprobs": None,
@@ -507,10 +661,11 @@ class CompletionHandler(BaseHTTPRequestHandler):
                 choices.append(choice)
         if stream:
             if include_usage:
-                out.send(dict(base, choices=[], usage=usage(prompt_total, completion)))
+                out.send(dict(base, choices=[], usage=usage(prompt_total, completion, cached)))
             out.send("[DONE]")
             return
-        self.reply(HTTPStatus.OK, dict(base, choices=choices, usage=usage(prompt_total, completion), kiloarc=stats))
+        self.reply(HTTPStatus.OK, dict(base, choices=choices, usage=usage(prompt_total, completion, cached),
+                                       kiloarc=stats))
 
     def _legacy_logprobs(self, result, top, start):
         text = self.server.api.token_text
@@ -591,7 +746,7 @@ class CompletionHandler(BaseHTTPRequestHandler):
             out.send({"type": "response.created", "response": response})
             out.send({"type": "response.in_progress", "response": response})
         track = self.server.batch_worker.request() if self.server.batch_worker is not None else nullcontext()
-        with self.server.sessions.open("response:" + root) as session, engine.request(), track:
+        with engine.request(), self.server.sessions.open("response:" + root) as session, track:
             result = api.generate(session, prompt, limit, sampling, controls=controls, stops=(),
                                   parse_tools=mode != "none", on_event=builder.event)
         if not parallel and len(result.parser.calls) > 1:
@@ -626,7 +781,8 @@ class CompletionHandler(BaseHTTPRequestHandler):
 def engine_stats(record):
     """Per-choice engine timing, returned beside the OpenAI fields under ``kiloarc``."""
     return {key: record[key] for key in ("prefill_s", "decode_s", "reused_tokens", "batched_steps",
-                                         "prefill_batch_size", "mtp_verified", "mtp_accepted") if key in record}
+                                         "prefill_batch_size", "mtp_verified", "mtp_accepted", "mtp_resumes")
+            if key in record}
 
 
 def response_input(value):
@@ -807,20 +963,20 @@ class OutputBuilder:
                     item["content"][0]["logprobs"] = entries
 
 
-def report_concurrency(engine, max_num_seqs):
+def report_concurrency(engine, max_num_seqs, limit=None):
     import sys
-    limit = engine.context_limit()
-    total = max_num_seqs * engine.capacity
     print(f"KiloArc concurrency: up to {max_num_seqs} requests at once (--max-num-seqs); later requests wait",
           file=sys.stderr, flush=True)
-    if total > limit:
-        print(f"KiloArc warning: {max_num_seqs} requests of up to {engine.capacity:,} tokens need about "
-              f"{total:,} tokens of context; this GPU fits about {limit:,}. Long concurrent requests may run "
-              f"out of GPU memory", file=sys.stderr, flush=True)
+    if engine.sparse:
+        fit = max(1, (engine.context_limit() if limit is None else limit) // engine.capacity)
+        if fit < max_num_seqs:
+            print(f"KiloArc: a request past {engine.dense_budget:,} tokens keeps K/V for the whole --context "
+                  f"({engine.capacity:,} tokens); about {fit} such request{'s' if fit > 1 else ''} fit in GPU "
+                  f"memory at once, others wait for one to finish", file=sys.stderr, flush=True)
 
 
 def serve(engine, address, *, batch_decode=False, warmup=True, model_name, api_key=None, effort="off",
-          defaults=None, max_tokens=None, max_num_seqs=8):
+          defaults=None, max_tokens=None, max_num_seqs=4):
     host, sep, port = address.rpartition(":")
     if not sep or not host or not port.isdecimal() or not 0 <= int(port) <= 65535:
         raise ValueError("--serve expects HOST:PORT")
@@ -828,7 +984,9 @@ def serve(engine, address, *, batch_decode=False, warmup=True, model_name, api_k
         started = perf_counter()
         engine.warmup()
         print(f"KiloArc warmup completed in {perf_counter() - started:.2f}s", flush=True)
-    report_concurrency(engine, max_num_seqs)
+    # After warm-up: the estimate counts the graphs it captured.
+    limit = engine.report_context()
+    report_concurrency(engine, max_num_seqs, limit)
     with CompletionServer((host, int(port)), engine, batch_decode=batch_decode, model_name=model_name,
                           api_key=api_key, effort=effort, defaults=defaults, max_tokens=max_tokens,
                           max_num_seqs=max_num_seqs) as server:

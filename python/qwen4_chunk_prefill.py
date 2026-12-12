@@ -111,7 +111,7 @@ class ChunkPrefill:
     """Eager continuation inside the existing dense QSA budget."""
 
     def __init__(self, model, ops, capacity=None, *, cache=None, position=0, track_index=True,
-                 allow_sparse=False, fixed_kv=None, kv_slots=0, packed_kv=None, packed_slots=None):
+                 allow_sparse=False, fixed_kv=None, kv_slots=0, packed_kv=None, packed_slots=None, own_packed=False):
         self.model = model
         self.ops = ops
         self.device = model.rotary_emb.inv_freq.device
@@ -127,7 +127,9 @@ class ChunkPrefill:
         self.allow_sparse = allow_sparse
         self.fixed_kv,self.kv_slots = fixed_kv,kv_slots
         self.packed_kv = packed_kv
-        if (self.packed_kv is None and not position and fixed_kv is not None and kv_slots>=8192
+        # A fresh long prefill packs its K/V into a workspace of its own; ``own_packed`` gives a continuation
+        # one too (it packs the retained prefix on first use).
+        if (self.packed_kv is None and fixed_kv is not None and (own_packed or (not position and kv_slots>=8192))
                 and getattr(ops,"sparse_prompt_packed",None) is not None):
             self.packed_kv = {}
         self.failed = False

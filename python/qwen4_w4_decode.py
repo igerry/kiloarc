@@ -9,6 +9,10 @@ import re
 import sys
 import time
 
+# Expandable segments keep long prefill from fragmenting device memory: with the default allocator a 256K prompt
+# held 8 GiB more than it used and the driver spilled the excess to system memory. Set before torch allocates.
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 
 import qwen4_kv
@@ -141,8 +145,8 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
     parser.add_argument("--served-model-name", default="Qwen4-35B-A3B",
                         help="model ID reported by /v1/models and expected in requests (default: Qwen4-35B-A3B)")
     parser.add_argument("--api-key", help="require this key as 'Authorization: Bearer <key>' on HTTP requests")
-    parser.add_argument("--max-num-seqs", type=int, default=8, metavar="N",
-                        help="HTTP requests processed at once; later requests wait in a queue (default: 8)")
+    parser.add_argument("--max-num-seqs", type=int, default=4, metavar="N",
+                        help="HTTP requests processed at once; later requests wait in a queue (default: 4)")
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off",
                         help="default thinking for chat requests that do not set reasoning_effort (default: off)")
     parser.add_argument("--mtp", type=int, nargs="?", const=3, default=None, metavar="N",
@@ -193,8 +197,9 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                         help="attention K/V cache format: auto (BF16), bfloat16, fp8 (E4M3, one scale per vector), "
                              "fp8_e4m3 (same as fp8) or nvfp4 (E2M1, one E4M3 scale per 16 values; the format "
                              "Qwen4 was trained for); default: auto")
-    parser.add_argument("--native-qsa", action=argparse.BooleanOptionalAction,
-                        help="use the native QSA decoder above 128 slots (default for the speed HTTP service)")
+    # Attention above 128 slots always decodes with the native QSA kernels; the flag is accepted so that
+    # older command lines still run, and changes nothing.
+    parser.add_argument("--native-qsa", action="store_true", help="always on")
     parser.add_argument("--native-prompt-qsa", action="store_true",
                         help="try the direct indexed XMX attention for long prompts")
     index_mode = parser.add_mutually_exclusive_group()
@@ -258,9 +263,8 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
     public = {"checkpoint", "kernel", "help", "dense_w8_dir", "context", "kv_cache_dtype", "max_num_seqs",
               "text", "chat", "image",
               "interactive", "serve", "tokens", "stream", "temperature", "top_k", "top_p", "seed", "stop",
-              "ignore_eos", "json", "mtp", "warmup", "batch_decode", "native_qsa", "native_prompt_qsa",
-              "native_prompt_rank", "prompt_ids", "repetitions", "served_model_name", "api_key",
-              "reasoning_effort"}
+              "ignore_eos", "json", "mtp", "warmup", "batch_decode", "prompt_ids", "repetitions", "served_model_name",
+              "api_key", "reasoning_effort"}
     for action in parser._actions:
         # Development switches stay accepted but are left out of --help.
         if action.dest not in public:
@@ -315,7 +319,7 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
         if args.json and (args.stream or args.interactive or args.serve is not None):
             parser.error("--json is available for a single, non-streaming text request")
     request_options = {"--device", "--preset", "--dense-w8-dir", "--tokens", "--repetitions", "--gpu-access",
-                       "--long-qsa", "--long-prompt-graph", "--native-qsa", "--no-native-qsa", "--native-prompt-qsa", "--native-prompt-index", "--native-prompt-rank", "--prompt-ids", "--pp512", "--prefill-length", "--compare", "--profile-stages",
+                       "--long-qsa", "--long-prompt-graph", "--native-qsa", "--native-prompt-qsa", "--native-prompt-index", "--native-prompt-rank", "--prompt-ids", "--pp512", "--prefill-length", "--compare", "--profile-stages",
                        "--fp32-routing", "--no-fp32-routing", "--profile-prompt-ple", "--prefault-ple", "--background-prefault-ple", "--deterministic-onednn", "--no-deterministic-onednn", "--sample-logits", "--trace-layers", "--max-new-tokens", "--text", "--prompt", "--interactive", "--serve", "--batch-decode", "--no-batch-decode", "--warmup", "--no-warmup", "--mtp", "--kv-cache-dtype", "--max-num-seqs", *text_options}
     kernel_options = [arg.split("=",1)[0] for arg in argv if arg.startswith("--")
                       and arg.split("=",1)[0] not in request_options]
@@ -548,19 +552,14 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                             args.hc_down_group if args.dense_w8_scope == "hc-both-head" else None, args.qsa_merged_bf16,
                             args.short_attention, args.fused_route, args.shared_fixed_stride, args.hc_up_head_g32,
                             prompt_fusions=prompt_fusions)
-            use_native_qsa = args.native_qsa
-            if use_native_qsa is None:
-                use_native_qsa = (args.serve is not None and args.preset == "speed"
-                                  and hasattr(ops_library, "qwen4_weighted_qsa"))
-            if use_native_qsa:
-                # Ordinary speed requests use fused AV when available.
-                # Speculation selects its validation weighting per request.
-                dense_av = (text_mode and args.preset=="speed"
-                            and hasattr(ops_library,"qwen4_av_qsa")
-                            and hasattr(ops_library,"qwen4_qsa_scale_mask"))
-                ops.install_native_qsa("weighted")
-                if dense_av:
-                    ops.install_dense_qsa()
+            if not hasattr(ops_library, "qwen4_weighted_qsa"):
+                parser.error("the kernel library has no native QSA decoder (qwen4_weighted_qsa); rebuild it")
+            # Ordinary speed requests use fused AV when available.
+            # Speculation selects its validation weighting per request.
+            ops.install_native_qsa("weighted")
+            if (text_mode and args.preset=="speed" and hasattr(ops_library,"qwen4_av_qsa")
+                    and hasattr(ops_library,"qwen4_qsa_scale_mask")):
+                ops.install_dense_qsa()
             if args.native_prompt_qsa:
                 ops.install_sparse_prompt()
             if args.native_prompt_index or args.native_prompt_rank:
@@ -605,8 +604,9 @@ def main(argv=None, *, evaluate_quality=None, runtime_eval=False):
                                     deterministic=args.deterministic_onednn is not False,context=args.context,
                                     mtp_kernel=args.kernel if args.mtp else None, mtp_drafts=args.mtp or 3,
                                     short_graphs=args.serve is not None and args.warmup is not False)
-                engine.report_context()
-                if args.serve is not None:
+                if args.serve is None:
+                    engine.report_context()
+                else:
                     from qwen4_http import serve
                     # Requests that omit sampling fields get the checkpoint's generation
                     # defaults, unless the server was started with explicit values.

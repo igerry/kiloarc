@@ -1,5 +1,5 @@
 """Fresh dense text prompts sharing stateless projections on one B70."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from itertools import chain
 from unittest.mock import patch
@@ -25,7 +25,9 @@ def supports_prefill(engine, length):
                     for layer in engine.model.layers if hasattr(layer,"linear_attn")))
 
 
-def batch_prefill(engine, inputs, *, all_hidden=False):
+def batch_prefill(engine, inputs, *, all_hidden=False, residuals=False):
+    """Prefill two to four fresh prompts together: per prompt its cache and last hidden row (every row with
+    ``all_hidden``), and with ``residuals`` the multi-stream rows before the final mixer (None otherwise)."""
     model,ops = engine.model,engine.ops
     sizes = [len(ids) for ids in inputs]
     if not 2<=len(sizes)<=4 or any(not supports_prefill(engine,n) for n in sizes):
@@ -87,7 +89,21 @@ def batch_prefill(engine, inputs, *, all_hidden=False):
             else:
                 block = layer.linear_attn
                 stack.enter_context(patch.object(block,"forward",partial(delta,block)))
+        seen = []
+        if residuals:
+            # Observes the final mixer's input; the arithmetic is unchanged.
+            stack.enter_context(observe(model.hyper_connection_mixer, seen))
         result = model(input_ids=ids,position_ids=position_ids,use_cache=False,
                        attention_mask={"linear_attention":None,"indexed_attention":None})
     chunks = result.last_hidden_state.split(sizes,dim=1)
-    return [(cache,x if all_hidden else x[:,-1]) for cache,x in zip(caches,chunks,strict=True)]
+    rows = seen[-1].split(sizes,dim=1) if seen else (None,)*len(sizes)
+    return [(cache,x if all_hidden else x[:,-1],row) for cache,x,row in zip(caches,chunks,rows,strict=True)]
+
+
+@contextmanager
+def observe(module, seen):
+    handle = module.register_forward_pre_hook(lambda _module, args: seen.append(args[0]))
+    try:
+        yield
+    finally:
+        handle.remove()

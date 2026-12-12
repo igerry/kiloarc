@@ -543,7 +543,11 @@ extern "C" int qwen4_index_update_rows(sycl::queue *q, const bf16 *projected, co
         });
         q->parallel_for(sycl::range<1>(4*128),[=](sycl::id<1> id) {
             const size_t slot=id[0]/128, i=id[0]%128;
-            const size_t pos=(end-1)-(((end-1)%4+4-slot)%4);
+            // The last position of this slot; none before position 0 (an unsigned
+            // wrap would read before the inputs).
+            const size_t back=((end-1)%4+4-slot)%4;
+            if (back>end-1) return;
+            const size_t pos=(end-1)-back;
             if (pos<start) return;
             tail[slot*256+i]=projected[(pos-start)*640+512+i];
             if (i<64) {
@@ -573,12 +577,13 @@ static int gather_grouped(sycl::queue *q, const bf16 *keys, const bf16 *values,
                 const size_t slot=begin+lane;
                 if (slot>=pitch) continue;
                 const size_t dst=((row*heads+head)*pitch+slot)*width;
+                // Without selected_keys only the values are gathered (the scores read the keys).
                 if (slot<used) {
                     const size_t src=(head*context+row_indices[slot])*width;
-                    es::block_store(selected_keys+dst,es::block_load<bf16,width>(keys+src));
+                    if (selected_keys) es::block_store(selected_keys+dst,es::block_load<bf16,width>(keys+src));
                     es::block_store(selected_values+dst,es::block_load<bf16,width>(values+src));
                 } else {
-                    es::block_store(selected_keys+dst,zero);
+                    if (selected_keys) es::block_store(selected_keys+dst,zero);
                     es::block_store(selected_values+dst,zero);
                 }
             }
